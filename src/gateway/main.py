@@ -83,7 +83,8 @@ async def generate(req: GenerateRequest):
     except RpcTimeout as e:
         raise HTTPException(status_code=504, detail=str(e))
     except RpcError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        # conflict: another prompt of this conversation is still being answered
+        raise HTTPException(status_code=409 if e.code == "conflict" else 502, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

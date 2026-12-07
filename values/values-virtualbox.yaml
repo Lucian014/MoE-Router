@@ -1,5 +1,3 @@
-#
-
 global:
   imageTag: main
   imagePullPolicy: Always
@@ -15,10 +13,28 @@ rabbitmq:
 gateway:
   nodeSelector:
     kubernetes.io/hostname: k8s-route
-  # Traefik listens on 80/443 on every node; on the workstation: "192.168.56.103  llm-router" in /etc/hosts
-  # (Ingress hosts must be lowercase; DNS names are case-insensitive, so http://LLM-Router/ works too)
   ingress:
     host: llm-router
+
+# The catalog sized for Ollama's 20Gi on k8s-compute (ollama.residentModels): 5 generation models
+# (16.7Gi with the 3Gi reserved for bge-m3 + headroom; 14.4G used in the load test, 2026-11-23).
+# The disabled ones stay pulled on the node; translation, creative-writing and brainstorming fall
+# back to the default model (gemma3:4b). Development and the CPU baseline only: generation for the
+# measurements runs on vLLM on the A100 (docs/roadmap.md).
+# To add one: enabled: true, and disable another if helm says it doesn't fit.
+catalog:
+  models:
+    - { model_id: "gemma3:1b",          engine: ollama, category: open-qa,          complexity_tier: low,  memory: 1.1Gi, enabled: false }
+    - { model_id: "gemma3:4b",          engine: ollama, category: open-qa,          complexity_tier: high, memory: 3.6Gi, is_default: true }
+    - { model_id: "qwen2.5-coder:1.5b", engine: ollama, category: coding,           complexity_tier: low,  memory: 1.2Gi, enabled: false }
+    - { model_id: "qwen2.5-coder:3b",   engine: ollama, category: coding,           complexity_tier: high, memory: 2.2Gi }
+    - { model_id: "phi4-mini:3.8b",     engine: ollama, category: math,             complexity_tier: low,  memory: 3.1Gi }
+    - { model_id: "qwen3:4b-instruct",  engine: ollama, category: math,             complexity_tier: high, memory: 3.3Gi, enabled: false }
+    - { model_id: "gemma3:4b-it-qat",   engine: ollama, category: translation,      complexity_tier: high, memory: 5.2Gi, enabled: false }
+    - { model_id: "llama3.2:3b",        engine: ollama, category: text-rewrite,     complexity_tier: high, memory: 2.6Gi }
+    - { model_id: "qwen2.5:3b",         engine: ollama, category: summarization,    complexity_tier: high, memory: 2.2Gi }
+    - { model_id: "gemma3n:e2b",        engine: ollama, category: creative-writing, complexity_tier: high, memory: 7.3Gi, enabled: false }
+    - { model_id: "granite3.3:2b",      engine: ollama, category: brainstorming,    complexity_tier: high, memory: 2.0Gi, enabled: false }
 
 router:
   hfToken:
@@ -26,19 +42,19 @@ router:
   nodeSelector:
     kubernetes.io/hostname: k8s-route
 
-# light (chunking + calls to Ollama's embedding model), next to the router
 memory:
   nodeSelector:
     kubernetes.io/hostname: k8s-route
 
 ollama:
-  # reuse the models already pulled on k8s-compute (26 GB) instead of a new PVC
   persistence:
     hostPath: /var/models/ollama
-  # small request: models load on demand, and the old stack's Ollama shares this node
   resources:
     requests: { cpu: "1", memory: 2Gi }
     limits: { memory: 20Gi }
+  # every enabled model stays loaded: they must fit in the 20Gi above (checked at install)
+  residentModels: true
+  numParallel: 1
   nodeSelector:
     kubernetes.io/hostname: k8s-compute
 

@@ -4,6 +4,9 @@ router/router.py -- RabbitMQ consumer that picks a model for every prompt.
     Gateway --router.requests--> Router --worker.<model>--> Worker --reply_to--> Gateway
 
 For each request:
+  0. with a session_id: claim the conversation (sessions.busy_*), one request at a time; when
+     another prompt of it is still being answered, the caller gets a "conflict" error (409).
+     The worker releases it after storing the turn; a failure here releases it right away.
   1. with a session_id: read the session's routing state and its last turns from Postgres (R1)
   2. in parallel:
        - domain + complexity (session_routing.py): two independent Laya classifiers
@@ -146,6 +149,31 @@ async def load_session(session_id: uuid.UUID) -> tuple[SessionState | None, list
     return state, [TurnText(t.turn, t.user_content, t.assistant_content) for t in turns]
 
 
+class ConversationBusy(Exception):
+    """Another prompt of the conversation is still being answered."""
+
+
+def lease_seconds(message) -> float:
+    """How long a request may hold its conversation: until its deadline (the gateway stops
+    waiting then and the request expires in the queues), else SESSION_LEASE_SECONDS."""
+    left = remaining_seconds(message)
+    return left if left is not None and left > 0 else get_router_settings().session_lease_seconds
+
+
+async def claim_session(session_id: uuid.UUID, request_id: str, seconds: float) -> bool:
+    async with get_session() as session:
+        return await ChatSessionRepository(session).claim(session_id, request_id, seconds)
+
+
+async def release_session(session_id: uuid.UUID, request_id: str) -> None:
+    """Best effort: if it fails the claim still ends at its deadline."""
+    try:
+        async with get_session() as session:
+            await ChatSessionRepository(session).release(session_id, request_id)
+    except Exception as e:
+        print(f"[!] conversation {session_id} not released: {type(e).__name__}: {e}")
+
+
 # ------------------------------------------------------------------ retrieval
 def resolve_variant(requested: str | None) -> Preset:
     """RAG_VARIANT, or the request's `variant` when ALLOW_VARIANT_OVERRIDE is on (evaluation).
@@ -222,6 +250,7 @@ def _r(x, digits=4):
 
 
 async def route_message(message) -> None:
+    lease = None                         # (session_id, request id) while this request holds the conversation
     try:
         payload = json.loads(message.body.decode())
         prompt = payload.get("prompt", "")
@@ -235,7 +264,13 @@ async def route_message(message) -> None:
         if payload.get("session_id"):
             try:
                 session_id = uuid.UUID(str(payload["session_id"]))
+                request_id = message.correlation_id or str(uuid.uuid4())
+                if not await claim_session(session_id, request_id, lease_seconds(message)):
+                    raise ConversationBusy(f"conversation {session_id} already has a request in progress")
+                lease = (session_id, request_id)
                 state, turns = await load_session(session_id)
+            except ConversationBusy:
+                raise
             except Exception as e:      # answer without history rather than not at all
                 session_error = f"{type(e).__name__}: {e}"
                 print(f"[!] {message.correlation_id}: session not loaded, routing without it: {session_error}")
@@ -316,6 +351,8 @@ async def route_message(message) -> None:
         })
         if session_id is not None and session_error is None:
             payload["turn"] = next_turn                # 1 for a new session
+        if lease:
+            payload["lease"] = lease[1]                # the worker releases the conversation with it
 
         print(f"[*] {message.correlation_id}: {decision.reason}"
               f"{' (inherited)' if decision.inherited else ''} domain={decision.domain} "
@@ -327,12 +364,19 @@ async def route_message(message) -> None:
         # forward() preserves correlation_id + reply_to (+ the deadline)
         if not await mq_client.forward(message=message, routing_key=worker_queue, payload=payload):
             print(f"[!] {message.correlation_id}: deadline passed during routing, dropped")
+            if lease:
+                await release_session(*lease)
 
     except json.JSONDecodeError:
         print("[!] Received invalid JSON")
         raise
+    except ConversationBusy as e:
+        print(f"[!] {message.correlation_id}: {e}")
+        raise
     except Exception as e:
         print(f"[!] Error routing message: {e}")
+        if lease:                                      # nothing reached a worker: free it now
+            await release_session(*lease)
         raise
 
 
@@ -365,6 +409,8 @@ async def main():
                 return
             try:
                 await route_message(message)
+            except ConversationBusy as e:
+                await mq_client.reply_error(message, str(e), code="conflict")
             except Exception as e:
                 # Answer the Gateway right away instead of letting it wait for its timeout.
                 # The message is still acked: a request that can't be routed would fail

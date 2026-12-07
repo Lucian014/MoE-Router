@@ -548,3 +548,46 @@ def test_cluster_eval_ask_reads_presence_from_the_reply(app_db):
     assert sent[0]["variant"] == "V2" and sent[0]["session_id"] == row["session_id"]
     assert (row["present"], row["via"]) == (True, "fragment") and row["fragments"] >= 1
     assert "| V2 | 1 | V2 |" in cluster_eval.report([row], ["V2"])
+
+
+# ------------------------------------------------------------------ one request at a time per conversation
+def test_a_conversation_is_claimed_by_one_request_at_a_time(sid):
+    async def claim(request_id, seconds=60):
+        async with db() as s:
+            return await ChatSessionRepository(s).claim(sid, request_id, seconds)
+
+    async def release(request_id):
+        async with db() as s:
+            await ChatSessionRepository(s).release(sid, request_id)
+
+    async def scenario():
+        assert await claim("r1")                        # a new conversation: its row is created
+        assert not await claim("r2")                    # r1 still answering
+        await release("r2")                             # not the holder: no effect
+        assert not await claim("r2")
+        await release("r1")
+        assert await claim("r2")
+        async with db() as s:
+            row = await ChatSessionRepository(s).get(sid)
+            assert (row.busy_request, row.domain) == ("r2", None)
+    run(scenario())
+
+
+def test_an_expired_claim_can_be_taken_over(sid):
+    async def scenario():
+        async with db() as s:
+            assert await ChatSessionRepository(s).claim(sid, "crashed", 0.05)
+        await asyncio.sleep(0.2)
+        async with db() as s:
+            assert await ChatSessionRepository(s).claim(sid, "next", 60)
+    run(scenario())
+
+
+def test_two_simultaneous_claims_one_wins(sid):
+    async def claim(request_id):
+        async with db() as s:
+            return await ChatSessionRepository(s).claim(sid, request_id, 60)
+
+    async def scenario():
+        return await asyncio.gather(*(claim(f"r{i}") for i in range(5)))
+    assert sorted(run(scenario())) == [False, False, False, False, True]

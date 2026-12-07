@@ -4,6 +4,9 @@ Consumes `router.requests`, decides the model and builds its input, forwards to 
 The worker answers the gateway directly (correlation_id + reply_to are kept).
 
 Per request (`router.py: route_message`):
+0. session: claim the conversation (`sessions.busy_*`): one request at a time per conversation;
+   a prompt sent while another is being answered gets a `conflict` error (gateway: 409). The
+   worker releases it after storing the turn; a routing failure releases it right away
 1. session: routing state + last turns from Postgres (R1)
 2. in parallel: domain + complexity, and retrieval (RAG preset V1 / V2)
 3. model from the catalog (domain + complexity tier)

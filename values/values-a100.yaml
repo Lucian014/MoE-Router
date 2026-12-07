@@ -1,0 +1,67 @@
+# Generation on the A100 (vLLM), on top of values-virtualbox.yaml: `skaffold run -p a100`.
+#
+# Every catalog model runs in its own `vllm serve` on the A100, as the user's process on
+# 127.0.0.1; the workstation forwards each port to 192.168.56.1 (the host-only address the VMs
+# reach) with one SSH tunnel. This file is the single source for both sides:
+#   - the chart seeds the catalog from it (engine vllm, inference_host);
+#   - scripts/a100/vllm_models.py starts the servers from it (on the A100) and builds the tunnel
+#     (on the workstation): see scripts/a100/README.md.
+#
+# Per model, read only by vllm_models.py (the chart and the registry ignore them):
+#   hf_repo     the Hugging Face weights vLLM serves (BF16; the Ollama tags are GGUF, not usable).
+#               Gemma and Llama come from the unsloth/ copies: the same files as google/ and
+#               meta-llama/, without their download gate (the Gemma / Llama 3.2 licenses still apply)
+#   gpu_memory  --gpu-memory-utilization: the fraction of the whole A100 (80 GB) this server takes,
+#               weights + KV cache. What remains after the weights is KV cache, i.e. how many
+#               requests it batches at once (its log: "Maximum concurrency for N tokens").
+#               Together they must fit next to the other users of the machine (nvidia-smi).
+#   vllm_args   optional, extra `vllm serve` arguments (a list)
+# The port comes from inference_host; --served-model-name = model_id (the worker's health check
+# looks it up in /v1/models), --max-model-len = context_window. Models with the same port share
+# one server (same hf_repo): gemma3:4b-it-qat is gemma3:4b served under a second name.
+#
+# 4 models enabled, 0.50 of the GPU (a100.gpuLimit below): the VirtualBox ones without
+# llama3.2:3b (text-rewrite falls back to the default, gemma3:4b). context_window 4096 like on CPU;
+# for the second measurement run raise it to 8192 (restart the servers: --max-model-len follows it).
+a100:
+  # the enabled servers' gpu_memory must add up to at most this (vllm_models.py refuses otherwise)
+  gpuLimit: 0.5
+  # `start` arms a timer on the A100 that stops every server after this long, if nobody did
+  # (a dropped VPN, a forgotten `stop`); 0 = never. `stop` disarms it.
+  stopAfterHours: 3
+
+catalog:
+  models:
+    - { model_id: "gemma3:4b",          engine: vllm, category: open-qa,          complexity_tier: high, is_default: true,
+        inference_host: "http://192.168.56.1:8101", context_window: 4096, hf_repo: unsloth/gemma-3-4b-it,                  gpu_memory: 0.15 }
+    - { model_id: "qwen2.5-coder:3b",   engine: vllm, category: coding,           complexity_tier: high,
+        inference_host: "http://192.168.56.1:8102", context_window: 4096, hf_repo: Qwen/Qwen2.5-Coder-3B-Instruct,         gpu_memory: 0.11 }
+    - { model_id: "phi4-mini:3.8b",     engine: vllm, category: math,             complexity_tier: low,
+        inference_host: "http://192.168.56.1:8103", context_window: 4096, hf_repo: microsoft/Phi-4-mini-instruct,          gpu_memory: 0.13 }
+    - { model_id: "qwen2.5:3b",         engine: vllm, category: summarization,    complexity_tier: high,
+        inference_host: "http://192.168.56.1:8105", context_window: 4096, hf_repo: Qwen/Qwen2.5-3B-Instruct,               gpu_memory: 0.11 }
+    # disabled: enable when the GPU has room (their gpu_memory adds up; raise a100.gpuLimit)
+    - { model_id: "llama3.2:3b",        engine: vllm, category: text-rewrite,     complexity_tier: high, enabled: false,
+        inference_host: "http://192.168.56.1:8104", context_window: 4096, hf_repo: unsloth/Llama-3.2-3B-Instruct,          gpu_memory: 0.13 }
+    - { model_id: "gemma3:4b-it-qat",   engine: vllm, category: translation,      complexity_tier: high, enabled: false,
+        inference_host: "http://192.168.56.1:8101", context_window: 4096, hf_repo: unsloth/gemma-3-4b-it,                  gpu_memory: 0.15 }
+    - { model_id: "gemma3:1b",          engine: vllm, category: open-qa,          complexity_tier: low,  enabled: false,
+        inference_host: "http://192.168.56.1:8106", context_window: 4096, hf_repo: unsloth/gemma-3-1b-it,                  gpu_memory: 0.06 }
+    - { model_id: "qwen2.5-coder:1.5b", engine: vllm, category: coding,           complexity_tier: low,  enabled: false,
+        inference_host: "http://192.168.56.1:8107", context_window: 4096, hf_repo: Qwen/Qwen2.5-Coder-1.5B-Instruct,       gpu_memory: 0.07 }
+    - { model_id: "qwen3:4b-instruct",  engine: vllm, category: math,             complexity_tier: high, enabled: false,
+        inference_host: "http://192.168.56.1:8108", context_window: 4096, hf_repo: Qwen/Qwen3-4B-Instruct-2507,            gpu_memory: 0.14 }
+    - { model_id: "gemma3n:e2b",        engine: vllm, category: creative-writing, complexity_tier: high, enabled: false,
+        inference_host: "http://192.168.56.1:8109", context_window: 4096, hf_repo: unsloth/gemma-3n-E2B-it,                gpu_memory: 0.17 }
+    - { model_id: "granite3.3:2b",      engine: vllm, category: brainstorming,    complexity_tier: high, enabled: false,
+        inference_host: "http://192.168.56.1:8110", context_window: 4096, hf_repo: ibm-granite/granite-3.3-2b-instruct,    gpu_memory: 0.09 }
+
+# Ollama only embeds (bge-m3 for the memory service), kept loaded by residentModels.
+ollama:
+  resources:
+    limits: { memory: 6Gi }
+
+# vLLM batches the requests it gets at once: the worker sends this many per model. 16 is a start
+# for the load test (1..16 users); the server queues whatever doesn't fit in its KV cache.
+worker:
+  prefetch: 16

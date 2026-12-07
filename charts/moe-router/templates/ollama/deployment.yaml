@@ -43,10 +43,23 @@ spec:
           env:
             - name: OLLAMA_CONTEXT_LENGTH
               value: {{ .Values.ollama.contextLength | quote }}
+            {{- if .Values.ollama.residentModels }}
+            # every model it serves stays loaded: never unloaded, never evicted (sized by catalog-validate)
+            {{- $models := compact (splitList "," (include "moe.ollama.models" .)) }}
+            - name: OLLAMA_KEEP_ALIVE
+              value: "-1"
+            - name: OLLAMA_MAX_LOADED_MODELS
+              value: {{ add (len $models) (ternary 1 0 (eq (include "moe.ollama.residentEmbedding" .) "true")) | quote }}
+            {{- else }}
             - name: OLLAMA_KEEP_ALIVE
               value: {{ .Values.ollama.keepAlive | quote }}
             {{- with .Values.ollama.maxLoadedModels }}
             - name: OLLAMA_MAX_LOADED_MODELS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.ollama.numParallel }}
+            - name: OLLAMA_NUM_PARALLEL
               value: {{ . | quote }}
             {{- end }}
           # GET / answers "Ollama is running"

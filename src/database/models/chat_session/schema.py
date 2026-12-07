@@ -29,6 +29,11 @@ class ChatSession(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+    # the request in progress (its correlation id) and until when it may hold the conversation:
+    # one request at a time per conversation, see ChatSessionRepository.claim()
+    busy_request: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    busy_until: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     def __repr__(self) -> str:
         return (
             f"<ChatSession id={self.id} domain={self.domain!r} "

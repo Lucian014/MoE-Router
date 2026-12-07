@@ -1,6 +1,7 @@
 """route_message (src/router/router.py) with a session: fake classifiers, session store and queue."""
 import asyncio
 import json
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -11,6 +12,7 @@ from router.routing_rule import Model
 from router.session_routing import SessionState
 from shared.memory.assembly import Fragment, TurnText
 from shared.prompts import SYSTEM_PROMPT
+from shared.rabbitmq import DEADLINE_HEADER
 
 CATALOG = [
     Model("gemma3:4b", category="open-qa", complexity_tier="high", is_default=True),
@@ -34,15 +36,18 @@ class Complexity:
 
 class FakeMQ:
     def __init__(self):
-        self.forwarded = []
+        self.forwarded, self.leases = [], None
 
     async def forward(self, message, routing_key, payload):
         self.forwarded.append((routing_key, payload))
+        if self.leases and "lease" in payload:          # the worker answers and frees the conversation
+            self.leases.held.discard(uuid.UUID(payload["session_id"]))
         return True
 
 
 class Message:
     correlation_id = "c1"
+    headers = {}                   # no deadline
 
     def __init__(self, payload):
         self.body = json.dumps(payload).encode()
@@ -61,7 +66,30 @@ def env(monkeypatch):
                 Complexity("high", 0.52))
 
     monkeypatch.setattr(router, "classify", classify)
+    leases = Leases()
+    monkeypatch.setattr(router, "claim_session", leases.claim)
+    monkeypatch.setattr(router, "release_session", leases.release)
+    monkeypatch.setattr(router, "LEASES", leases, raising=False)
+    mq.leases = leases
     return mq, calls, monkeypatch
+
+
+class Leases:
+    """sessions.busy_*: claim / release, without Postgres."""
+
+    def __init__(self):
+        self.held, self.claims, self.released = set(), [], []
+
+    async def claim(self, session_id, request_id, seconds):
+        self.claims.append((session_id, request_id, seconds))
+        if session_id in self.held:
+            return False
+        self.held.add(session_id)
+        return True
+
+    async def release(self, session_id, request_id):
+        self.released.append((session_id, request_id))
+        self.held.discard(session_id)
 
 
 def route(payload):
@@ -239,3 +267,76 @@ def test_request_variant_needs_the_override_switch(env):
     assert [p["rag_variant"] for _, p in mq.forwarded] == ["V2", "V1", "V0"]
     with pytest.raises(ValueError, match="offline"):
         route({"prompt": "cum era funcția?", "session_id": sid, "variant": "V4"})
+
+
+# ------------------------------------------------------------------ one request at a time per conversation
+def test_a_busy_conversation_is_refused_before_anything_else(env):
+    mq, calls, monkeypatch = env
+    sid = uuid.uuid4()
+    router.LEASES.held.add(sid)                         # another prompt is being answered
+    loaded = []
+
+    async def load(session_id):
+        loaded.append(session_id)
+        return None, []
+
+    monkeypatch.setattr(router, "load_session", load)
+    with pytest.raises(router.ConversationBusy):
+        route({"prompt": "a doua întrebare", "session_id": str(sid)})
+    assert (mq.forwarded, calls, loaded, router.LEASES.released) == ([], [], [], [])
+
+
+def test_the_claim_goes_to_the_worker_which_releases_it(env):
+    mq, _, monkeypatch = env
+    with_session(monkeypatch, None, [])
+    sid = uuid.uuid4()
+    route({"prompt": "salut", "session_id": str(sid)})
+
+    ((claimed, request_id, seconds),) = router.LEASES.claims
+    assert (claimed, request_id) == (sid, "c1") and seconds > 0
+    (_, payload), = mq.forwarded
+    assert payload["lease"] == "c1"
+    assert router.LEASES.released == []                 # the worker's job (FakeMQ.forward), not the router's
+
+
+def test_a_routing_failure_releases_the_conversation(env):
+    mq, _, monkeypatch = env
+    with_session(monkeypatch, None, [])
+
+    def broken(prompt):
+        raise RuntimeError("classifier exploded")
+
+    monkeypatch.setattr(router, "classify", broken)
+    sid = uuid.uuid4()
+    with pytest.raises(RuntimeError):
+        route({"prompt": "salut", "session_id": str(sid)})
+    assert router.LEASES.released == [(sid, "c1")]
+
+
+def test_a_request_past_its_deadline_releases_the_conversation(env):
+    mq, _, monkeypatch = env
+    with_session(monkeypatch, None, [])
+
+    async def too_late(message, routing_key, payload):
+        return False
+
+    monkeypatch.setattr(mq, "forward", too_late)
+    sid = uuid.uuid4()
+    route({"prompt": "salut", "session_id": str(sid)})
+    assert router.LEASES.released == [(sid, "c1")]
+
+
+def test_without_a_session_there_is_nothing_to_claim(env):
+    mq, _, _ = env
+    route({"prompt": "salut"})
+    assert router.LEASES.claims == []
+    assert "lease" not in mq.forwarded[0][1]
+
+
+def test_lease_lasts_until_the_deadline():
+    class Msg:
+        headers = {DEADLINE_HEADER: int(time.time() * 1000) + 120_000}
+
+    assert 119 < router.lease_seconds(Msg()) <= 120
+    Msg.headers = {}
+    assert router.lease_seconds(Msg()) == router.get_router_settings().session_lease_seconds
