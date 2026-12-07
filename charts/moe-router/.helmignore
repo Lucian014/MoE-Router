@@ -1,7 +1,0 @@
-.DS_Store
-.git/
-.idea/
-*.swp
-*.tmp
-*.orig
-ci/

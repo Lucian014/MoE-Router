@@ -1,6 +1,5 @@
 src/router/checkpoints/
-scripts/laya/
-scripts/resources/
+research/
 **/__pycache__/
 **/*.pyc
 .git/
@@ -10,6 +9,4 @@ scripts/resources/
 tests/
 **/.env
 **/.env.*
-legacy/
 **/node_modules
-src/ui/dist

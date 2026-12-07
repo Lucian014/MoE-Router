@@ -1,7 +1,7 @@
 # shared/memory
 
 The RAG library: pure functions (no I/O except the embedding client), used by the memory service
-(writing), the router (reading) and `scripts/rag_eval` (offline). Design: `docs/rag-planv2.md`.
+(writing), the router (reading) and `research/rag_eval` (offline). Design: `docs/rag-planv2.md`.
 
 **Writing a turn** (memory service)
 

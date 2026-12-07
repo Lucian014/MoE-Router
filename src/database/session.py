@@ -8,7 +8,7 @@ from shared.config import get_postgres_settings
 
 
 # The engine is created on first use, not at import: importing `database` must not
-# require POSTGRES_* to be set (the router image imports it at build time).
+# require POSTGRES_* to be set (the router runs without a database when memory is off).
 @lru_cache
 def get_engine() -> AsyncEngine:
     return create_async_engine(
@@ -32,7 +32,7 @@ async def get_session() -> AsyncIterator[AsyncSession]:
     """
     Usage:
         async with get_session() as session:
-            repo = ModelRepository(session)
+            repo = TurnRepository(session)
             ...
 
     Commits on clean exit, rolls back on exception, always closes.

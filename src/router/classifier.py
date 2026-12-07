@@ -7,7 +7,7 @@ router/classifier.py -- the router's two INDEPENDENT Laya classifiers behind one
 
 The router talks to these functions, never to Laya directly (CLAUDE.md: classifiers are
 interchangeable). The question text lives in domain_schema.py / complexity_schema.py and must be
-byte-identical to the one used in training -- copy those files from scripts/laya/, never edit them here.
+byte-identical to the one used in training -- copy those files from research/laya/, never edit them here.
 
 Settings (shared/config.py, ClassifierSettings), read when load_classifiers() runs:
   DOMAIN_CHECKPOINT      local folder or HF repo  (default: the first of <CHECKPOINT_DIR>/<name>,

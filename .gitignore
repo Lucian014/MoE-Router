@@ -27,8 +27,8 @@ build/
 
 # --- Model artifacts and large data ---
 src/router/checkpoints/
-scripts/resources/
-scripts/laya/
+research/resources/
+research/laya/
 
 # --- Helm (chart dependencies and packaged charts) ---
 charts/*/charts/

@@ -1,0 +1,58 @@
+# The model catalog of the MoE Router. Check it with:
+#     python -m moe_router registry check registry.yaml [--probe]
+# The router re-reads it when it changes (a ConfigMap mounted as a directory, not with subPath, is
+# updated in the pod within a minute); an invalid edit is logged and the previous version kept.
+#
+# Adding a model = one entry: a name, its server's OpenAI-compatible URL and the categories it
+# serves. Everything else has a default or is asked from the server (GET {url}/models).
+#
+# Categories (the domain classifier's): coding, text-rewrite, summarization, translation,
+#   creative-writing, open-qa, math, brainstorming
+# Tiers (the complexity classifier's): low, high
+# Rule: per category and tier at most one enabled model. A request goes to the model of its
+# category and tier; else to another model of the category; else to default_model.
+
+# applied to every model that doesn't set the field
+defaults:
+  url: http://localhost:11434/v1        # here: one local Ollama serving every model
+  api_key_env: ""                       # env var with the bearer token for the servers ("" = none)
+  context_window: 4096                  # when neither the model nor its server gives it
+  max_output_tokens: 1024
+  max_concurrency: 4                    # requests at once per model, per router replica (proxy)
+  timeout_seconds: 120
+
+# where a request goes when no model fits (must be enabled)
+default_model: gemma3:4b
+
+models:
+  - name: gemma3:4b                     # what clients see; also the name at the server unless served_name
+    categories: [open-qa]
+    tier: high
+
+  - name: gemma3:1b
+    categories: [open-qa]
+    tier: low
+
+  - name: qwen2.5-coder:3b              # no tier: serves both tiers of its categories
+    categories: [coding]
+
+  - name: qwen3:4b-instruct
+    categories: [math, brainstorming]   # one model, several categories
+
+  - name: llama3.2:3b
+    categories: [text-rewrite, summarization, translation]
+    context_window: 8192
+
+  - name: gemma3n:e2b
+    categories: [creative-writing]
+    enabled: false                      # kept in the file, never routed to
+
+# A model on its own server (vLLM in OpenShift), with a key from a Secret:
+#
+#  - name: coder
+#    url: http://qwen-coder.ai-models.svc:8000/v1
+#    served_name: Qwen/Qwen2.5-Coder-7B-Instruct    # optional: discovered when the server serves one model
+#    api_key_env: CODER_API_KEY
+#    categories: [coding]
+#    tier: high
+#    # context_window: discovered from vLLM (max_model_len)

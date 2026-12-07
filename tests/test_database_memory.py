@@ -1,5 +1,5 @@
 """
-Session memory tables (sessions, turns, chunks) and the context limits on `models`, against a real
+Session memory tables (sessions, turns, chunks), against a real
 Postgres with pgvector. The migrations are applied first, so this also checks that they run.
 
 Skipped unless POSTGRES_TEST_PORT is set. Locally:
@@ -12,7 +12,6 @@ Optional: POSTGRES_TEST_HOST (localhost), POSTGRES_TEST_USER / POSTGRES_TEST_PAS
 POSTGRES_TEST_DB (model_registry). Every test works in its own session id and deletes it afterwards.
 """
 import asyncio
-import json
 import os
 import subprocess
 import sys
@@ -29,7 +28,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from database import (
     ChatSessionRepository,
     ChunkRepository,
-    ModelRepository,
     TurnAlreadyExistsError,
     TurnRepository,
 )
@@ -265,71 +263,7 @@ def test_deleting_a_session_cascades(sid):
     run(go())
 
 
-# ------------------------------------------------------------------ models: context limits
-def test_model_context_limits():
-    model_id = f"test-{uuid.uuid4().hex[:8]}"
-
-    async def go():
-        try:
-            async with db() as s:
-                repo = ModelRepository(s)
-                entry = await repo.create(model_id, "ollama", enabled=False)
-                assert (entry.context_window, entry.max_output_tokens) == (4096, 512)
-                with pytest.raises(ValueError):
-                    await repo.update(model_id, max_output_tokens=4096)          # no room for the prompt
-                updated = await repo.update(model_id, context_window=8192, max_output_tokens=1024)
-                assert updated.to_dict()["context_window"] == 8192
-            with pytest.raises(IntegrityError):                                 # the DB enforces it too
-                async with db() as s:
-                    await s.execute(text("UPDATE models SET max_output_tokens = 0 WHERE model_id = :m"),
-                                    {"m": model_id})
-        finally:
-            async with db() as s:
-                await s.execute(text("DELETE FROM models WHERE model_id = :m"), {"m": model_id})
-    run(go())
-
-
-# ------------------------------------------------------------------ the worker's turn store (W1)
-def test_worker_stores_numbered_turns_and_the_routing_state(sid, monkeypatch):
-    from database import session as db_session
-    from engine import ChatResult
-    from shared import config
-    from worker import worker
-
-    def fresh_settings():
-        config.get_postgres_settings.cache_clear()
-        db_session.get_engine.cache_clear()
-        db_session._session_factory.cache_clear()
-
-    for key, value in _env().items():
-        monkeypatch.setenv(key, value)
-    fresh_settings()
-    payload = {"prompt": "q1", "session_id": str(sid), "task_type": "coding",
-               "task_type_confidence": 0.91, "complexity_score": 0.2}
-
-    async def go():
-        try:
-            turn1, id1 = await worker.store_turn(payload, "q1", ChatResult("a1", 10, 2), "gemma3:1b")
-            turn2, id2 = await worker.store_turn({**payload, "prompt": "q2"}, "q2", ChatResult("a2"), "gemma3:1b")
-            assert (turn1, turn2) == (1, 2) and id2 > id1
-        finally:
-            await db_session.dispose_engine()
-        async with db() as s:
-            t1, t2 = await TurnRepository(s).list_recent(sid, 10)
-            assert (t1.user_content, t1.assistant_content, t1.model_id) == ("q1", "a1", "gemma3:1b")
-            assert (t1.prompt_tokens, t1.completion_tokens) == (10, 2)
-            assert (t1.predicted_domain, t1.effective_domain, t1.inherited) == ("coding", "coding", False)
-            assert t2.turn == 2
-            state = await ChatSessionRepository(s).get(sid)
-            assert (state.domain, state.complexity_score) == ("coding", pytest.approx(0.2))
-
-    try:
-        run(go())
-    finally:
-        fresh_settings()
-
-
-# ------------------------------------------------------------------ the memory service's indexer (W2)
+# ------------------------------------------------------------------ the indexer (W2)
 class FakeEmbedder:
     def __init__(self, model="fake-embed"):
         self.model, self.calls = model, []
@@ -424,130 +358,6 @@ def test_indexer_recomputes_only_the_terms_when_only_the_analyzer_changed(sid, a
         assert all(c.terms != ["stale"] for c in chunks) and any("verify_password" in c.terms for c in chunks)
 
     run(go())
-
-
-# ------------------------------------------------------------------ the router's retrieval (R2 + R3)
-class TopicEmbedder(FakeEmbedder):
-    """Texts about tokens point one way, everything else another."""
-
-    async def embed(self, texts):
-        return [onehot(1) if "token" in t.lower() else onehot(2) for t in texts]
-
-
-def test_router_retrieves_the_relevant_older_turn(sid, app_db, monkeypatch):
-    from memory.indexer import index_turn
-    from router import router
-    from shared.memory.presets import PRESETS
-
-    embedder = TopicEmbedder("topic-embed")
-    monkeypatch.setattr(router, "_embedder", embedder)
-    turns = [
-        ("cum sortez o listă în Python?", "Folosește `sorted(lista)`; pentru ordine inversă, `reverse=True`."),
-        ("cum creez un token JWT?", "Cu PyJWT: `jwt.encode({'sub': user_id}, SECRET, algorithm='HS256')`."),
-        ("și cum citesc un CSV?", "Cu `csv.DictReader(f)` sau `pandas.read_csv(path)`."),
-    ]
-
-    async def go():
-        try:
-            async with app_db.get_session() as s:
-                await ChatSessionRepository(s).ensure(sid)
-                ids = [await TurnRepository(s).create(sid, n, q, a) for n, (q, a) in enumerate(turns, 1)]
-            for turn_id in ids:
-                await index_turn(turn_id, embedder)
-            v1 = await router.retrieve(sid, 4, "cum era codul pentru token?", PRESETS["V1"])
-            v2 = await router.retrieve(sid, 4, "csv DictReader", PRESETS["V2"])
-            older = await router.retrieve(sid, 2, "cum era codul pentru token?", PRESETS["V1"])
-        finally:
-            await app_db.dispose_engine()
-
-        assert v1.candidates == 3
-        top = v1.fragments[0]
-        assert (top.turn, top.header, top.header_from_answer) == (2, "cum creez un token JWT?", False)
-        assert "jwt.encode" in top.content
-        assert set(v1.timings) == {"embed_ms", "search_ms", "rank_ms", "fetch_ms"}
-        assert v2.fragments[0].turn == 3                     # BM25 on the exact names
-        assert [f.turn for f in older.fragments] == [1]      # only turns before `before_turn`
-
-    run(go())
-
-
-# ------------------------------------------------------------------ scripts/rag_eval/cluster_eval.py
-def test_cluster_eval_seeds_and_clones_sessions(app_db):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "rag_eval"))
-    import cluster_eval
-    from dataset import load_dataset
-
-    session = next(s for s in load_dataset() if s.id.startswith("s03"))
-    question = session.questions[0]
-
-    async def go():
-        created = []
-        try:
-            template = await cluster_eval.seed(session, FakeEmbedder())
-            created.append(template)
-            copy = await cluster_eval.clone(template)
-            created.append(copy)
-            async with app_db.get_session() as s:
-                originals = await TurnRepository(s).list_recent(template, 100)
-                copies = await TurnRepository(s).list_recent(copy, 100)
-                original_chunks = [c for t in originals for c in await ChunkRepository(s).list_for_turn(t.id)]
-                copied_chunks = [c for t in copies for c in await ChunkRepository(s).list_for_turn(t.id)]
-                state = await ChatSessionRepository(s).get(copy)
-            gold = await cluster_eval.gold_chunk_ids(copy, session, question)
-        finally:
-            await cluster_eval.delete_sessions(created)
-            await app_db.dispose_engine()
-
-        assert [t.turn for t in copies] == list(range(1, len(session.turns) + 1))
-        assert [(t.user_content, t.header) for t in copies] == [(t.user_content, t.header) for t in originals]
-        assert len(copied_chunks) == len(original_chunks) > 0
-        assert {c.turn_id for c in copied_chunks} == {t.id for t in copies}       # re-pointed to the copies
-        assert state.domain == "math"
-        gold_turns = {g.turn for g in question.gold}
-        assert gold and all(c.turn in gold_turns for c in copied_chunks if c.id in gold)
-
-    run(go())
-
-
-def test_cluster_eval_ask_reads_presence_from_the_reply(app_db):
-    import httpx
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "rag_eval"))
-    import cluster_eval
-    from dataset import load_dataset
-
-    session = next(s for s in load_dataset() if s.id.startswith("s03"))
-    recent = 2                                               # the gateway reports 2 whole turns
-    question = next(q for q in session.questions                # every gold turn older than those
-                    if all(g.turn <= len(session.turns) - recent for g in q.gold))
-    sent = []
-
-    async def go():
-        created = []
-        try:
-            template = await cluster_eval.seed(session, FakeEmbedder())
-            created.append(template)
-
-            async def gateway(request):
-                body = json.loads(request.content)
-                sent.append(body)
-                gold = await cluster_eval.gold_chunk_ids(uuid.UUID(body["session_id"]), session, question)
-                return httpx.Response(200, json={"response": "16.7%", "model": "m", "latency_ms": 900.0, "routing": {
-                    "rag_variant": body["variant"], "recent_turns": recent, "retrieved_chunk_ids": sorted(gold),
-                    "context_tokens": 2000, "classify_ms": 30.0, "retrieval": {"embed_ms": 80.0}}})
-
-            async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
-                row = await cluster_eval.ask(http, "http://gw", session, question, template, "V2")
-            created.append(uuid.UUID(row["session_id"]))
-        finally:
-            await cluster_eval.delete_sessions(created)
-            await app_db.dispose_engine()
-        return row
-
-    row = run(go())
-    assert sent[0]["variant"] == "V2" and sent[0]["session_id"] == row["session_id"]
-    assert (row["present"], row["via"]) == (True, "fragment") and row["fragments"] >= 1
-    assert "| V2 | 1 | V2 |" in cluster_eval.report([row], ["V2"])
 
 
 # ------------------------------------------------------------------ one request at a time per conversation
