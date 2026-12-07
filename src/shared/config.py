@@ -35,6 +35,8 @@ EMBEDDING_KEEP_ALIVE                          30m
 MEMORY_MAX_ATTEMPTS                           3 (tries per turn, then the dead-letter queue)
 RPC_TIMEOUT_SECONDS      gateway              300 (> the worker's engine timeout of 240 s)
 CATALOG_REFRESH_SECONDS  router               30
+SESSION_LEASE_SECONDS                         300 (how long a request may hold its conversation when it has
+                                              no deadline; with one, until the deadline)
 SHORT_PROMPT_MAX_WORDS   router (session      3 (shorter prompts inherit the session's routing)
 DOMAIN_MIN_CONFIDENCE     routing)            0.5 (below: ambiguous domain, inherit)
 DOMAIN_MIN_MARGIN                             0.15 (top two closer than this: ambiguous, inherit)
@@ -180,6 +182,8 @@ class GatewaySettings(_Settings):
 
 class RouterSettings(_Settings):
     catalog_refresh_seconds: int = Field(30, validation_alias="CATALOG_REFRESH_SECONDS")
+    # one request at a time per conversation: the claim's length when the request has no deadline
+    session_lease_seconds: float = Field(300, gt=0, validation_alias="SESSION_LEASE_SECONDS")
     # session routing (router/session_routing.py)
     short_prompt_max_words: int = Field(3, ge=0, validation_alias="SHORT_PROMPT_MAX_WORDS")
     domain_min_confidence: float = Field(0.5, ge=0, le=1, validation_alias="DOMAIN_MIN_CONFIDENCE")

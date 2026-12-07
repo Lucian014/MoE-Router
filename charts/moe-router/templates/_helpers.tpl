@@ -115,6 +115,38 @@ storageClassName: {{ $sc | quote }}
 http://{{ include "moe.fullname" . }}-ollama:11434
 {{- end -}}
 
+{{/* The enabled catalog models the chart's Ollama serves (engine ollama, no inference_host of
+     their own, no worker.ollamaUrl), comma-separated. */}}
+{{- define "moe.ollama.models" -}}
+{{- $ids := list -}}
+{{- if and .Values.ollama.enabled (not .Values.worker.ollamaUrl) -}}
+{{- range .Values.catalog.models -}}
+{{- if and (eq .engine "ollama") (not .inference_host) (ne (toString .enabled) "false") -}}
+{{- $ids = append $ids .model_id -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $ids -}}
+{{- end -}}
+
+{{/* ollama.residentModels: the embedding model stays loaded too, when the memory service uses the
+     chart's Ollama. */}}
+{{- define "moe.ollama.residentEmbedding" -}}
+{{- if and .Values.ollama.residentModels .Values.memory.enabled (not .Values.memory.embeddingHost) -}}true{{- end -}}
+{{- end -}}
+
+{{/* A memory quantity ("2.5Gi", "512Mi") in MiB, rounded up. */}}
+{{- define "moe.mebibytes" -}}
+{{- $q := toString . -}}
+{{- if hasSuffix "Gi" $q -}}
+{{- mulf (float64 (trimSuffix "Gi" $q)) 1024 | ceil | int -}}
+{{- else if hasSuffix "Mi" $q -}}
+{{- float64 (trimSuffix "Mi" $q) | ceil | int -}}
+{{- else -}}
+{{- fail (printf "memory %q: give it in Mi or Gi (e.g. 2.5Gi, 512Mi)" $q) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* ---------------------------------------------------------------- secrets */}}
 
 {{/* A password: the explicit value if set; otherwise the one already stored in the Secret

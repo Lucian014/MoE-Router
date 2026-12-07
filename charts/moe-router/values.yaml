@@ -162,19 +162,25 @@ router:
 #   engine: vllm   -> set inference_host to that model's vLLM server (http://...:8000)
 # Optional per model: context_window (default 4096): the effective context at run time (Ollama
 #   num_ctx / vLLM --max-model-len), input + output; max_output_tokens (default 512).
+# memory: what the model takes once loaded in the chart's Ollama, with its context_window: the
+#   RSS of its llama-server process (`ollama ps` can understate it: gemma3:4b shows 2.9 GB, its
+#   process holds 3.6 GiB). Only the chart reads it: with ollama.residentModels the enabled models
+#   must fit in Ollama's memory limit together. Measured on CPU with num_ctx 4096 (2026-11-23):
+#   gemma3:4b, qwen2.5-coder:1.5b/3b, phi4-mini, llama3.2, qwen2.5:3b; the others estimated as
+#   1.3 x their file size (`ollama list`) -- measure them once loaded.
 catalog:
   models:
-    - { model_id: "gemma3:1b",          engine: ollama, category: open-qa,          complexity_tier: low }
-    - { model_id: "gemma3:4b",          engine: ollama, category: open-qa,          complexity_tier: high, is_default: true }
-    - { model_id: "qwen2.5-coder:1.5b", engine: ollama, category: coding,           complexity_tier: low }
-    - { model_id: "qwen2.5-coder:3b",   engine: ollama, category: coding,           complexity_tier: high }
-    - { model_id: "phi4-mini:3.8b",     engine: ollama, category: math,             complexity_tier: low }
-    - { model_id: "qwen3:4b-instruct",  engine: ollama, category: math,             complexity_tier: high }
-    - { model_id: "gemma3:4b-it-qat",   engine: ollama, category: translation,      complexity_tier: high }
-    - { model_id: "llama3.2:3b",        engine: ollama, category: text-rewrite,     complexity_tier: high }
-    - { model_id: "qwen2.5:3b",         engine: ollama, category: summarization,    complexity_tier: high }
-    - { model_id: "gemma3n:e2b",        engine: ollama, category: creative-writing, complexity_tier: high }
-    - { model_id: "granite3.3:2b",      engine: ollama, category: brainstorming,    complexity_tier: high }
+    - { model_id: "gemma3:1b",          engine: ollama, category: open-qa,          complexity_tier: low,  memory: 1.1Gi }
+    - { model_id: "gemma3:4b",          engine: ollama, category: open-qa,          complexity_tier: high, memory: 3.6Gi, is_default: true }
+    - { model_id: "qwen2.5-coder:1.5b", engine: ollama, category: coding,           complexity_tier: low,  memory: 1.2Gi }
+    - { model_id: "qwen2.5-coder:3b",   engine: ollama, category: coding,           complexity_tier: high, memory: 2.2Gi }
+    - { model_id: "phi4-mini:3.8b",     engine: ollama, category: math,             complexity_tier: low,  memory: 3.1Gi }
+    - { model_id: "qwen3:4b-instruct",  engine: ollama, category: math,             complexity_tier: high, memory: 3.3Gi }
+    - { model_id: "gemma3:4b-it-qat",   engine: ollama, category: translation,      complexity_tier: high, memory: 5.2Gi }
+    - { model_id: "llama3.2:3b",        engine: ollama, category: text-rewrite,     complexity_tier: high, memory: 2.6Gi }
+    - { model_id: "qwen2.5:3b",         engine: ollama, category: summarization,    complexity_tier: high, memory: 2.2Gi }
+    - { model_id: "gemma3n:e2b",        engine: ollama, category: creative-writing, complexity_tier: high, memory: 7.3Gi }
+    - { model_id: "granite3.3:2b",      engine: ollama, category: brainstorming,    complexity_tier: high, memory: 2.0Gi }
 
 # --------------------------------------------------------------------------------- Ollama
 # Serves every `engine: ollama` model of the catalog (loads a model on first use).
@@ -182,15 +188,30 @@ ollama:
   enabled: true
   image:
     repository: docker.io/ollama/ollama
-    tag: "0.32.15"
+    tag: "0.40.15"
+    # on CPU both 0.32.15 and 0.40.15 leave the old llama-server running when a model is swapped:
+    # see residentModels below
     pullPolicy: IfNotPresent
   # context window for every model (OLLAMA_CONTEXT_LENGTH); long prompts are cut beyond it
   contextLength: 8192
+  # Keep every model it serves loaded (OLLAMA_KEEP_ALIVE=-1, OLLAMA_MAX_LOADED_MODELS = their count,
+  # + the embedding model): no load time on a request and no model swaps. On CPU, Ollama
+  # (0.32.15, 0.40.15) leaves the old llama-server running when it swaps a model, so memory only
+  # grows until the pod is OOMKilled (load test, 2026-11-23); without swaps that never happens.
+  # The enabled models' `memory` + reservedMemory must fit in resources.limits.memory: the
+  # install fails otherwise. keepAlive and maxLoadedModels are ignored then.
+  residentModels: false
+  # memory next to the models: the embedding model (bge-m3 ~1.3Gi), request buffers, headroom
+  reservedMemory: 3Gi
   # how long a model stays in memory after its last request
   keepAlive: 5m
   # models loaded at once (OLLAMA_MAX_LOADED_MODELS); 0 = Ollama's default. Counts the memory
   # service's embedding model too: too low and it evicts a generation model on every turn
   maxLoadedModels: 0
+  # requests each loaded model answers at once (OLLAMA_NUM_PARALLEL); 0 = Ollama's default.
+  # Every slot keeps its own KV cache (contextLength tokens), so memory grows with it; raise
+  # together with worker.prefetch, else the extra requests only wait inside Ollama
+  numParallel: 0
   # NVIDIA GPUs (needs the GPU Operator / device plugin); 0 = CPU only
   gpu: 0
   persistence:
@@ -206,7 +227,8 @@ ollama:
   affinity: {}
 
 # --------------------------------------------------------------------------------- Workers
-# One Deployment per enabled catalog model: consumes worker.<model>, calls its engine.
+# One generic Deployment for every enabled model of the registry: consumes each worker.<model>
+# on its own channel, calls that model's engine.
 worker:
   image:
     repository: moe-worker

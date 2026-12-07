@@ -97,6 +97,15 @@ deploy:
           memory.image.repository: "{{.IMAGE_REPO_moe_memory}}"
           memory.image.tag: "{{.IMAGE_TAG_moe_memory}}@{{.IMAGE_DIGEST_moe_memory}}"
 
+# `skaffold run -p a100`: generation on the A100's vLLM servers (values/values-a100.yaml on top
+# of the VirtualBox nodes; the servers and the tunnel: scripts/a100/README.md)
+profiles:
+  - name: a100
+    patches:
+      - op: add
+        path: /deploy/helm/releases/0/valuesFiles/-
+        value: values/values-a100.yaml
+
 # Don't stamp Skaffold's per-run label into StatefulSet pod templates: it changes on every
 # `skaffold run`, which would restart Postgres and RabbitMQ although nothing changed.
 resourceSelector:

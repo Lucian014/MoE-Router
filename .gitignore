@@ -34,3 +34,6 @@ scripts/laya/
 charts/*/charts/
 charts/*/Chart.lock
 *.tgz
+
+# --- A100 vLLM servers: pid files and logs (scripts/a100/vllm_models.py) ---
+scripts/a100/run/

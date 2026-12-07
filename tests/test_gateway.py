@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gateway import main
+from shared.rabbitmq import RpcError
 
 
 class FakeMQ:
@@ -77,6 +78,19 @@ def test_probes_stay_at_the_root(client):
     http, _ = client
     assert http.get("/health").status_code == 200
     assert http.get("/api/health").status_code == 404
+
+
+@pytest.mark.parametrize("code, status", [("conflict", 409), (None, 502)])
+def test_rpc_errors_become_http_statuses(client, generate_path, code, status):
+    http, mq = client
+
+    async def fail(payload, routing_key, timeout):
+        raise RpcError("conversation already has a request in progress", code=code)
+
+    mq.call = fail
+    reply = http.post(generate_path, json={"prompt": "x", "session_id": str(uuid.uuid4())})
+    assert reply.status_code == status
+    assert "in progress" in reply.json()["detail"]
 
 
 # ------------------------------------------------------------------ the interface on /

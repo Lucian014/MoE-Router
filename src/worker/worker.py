@@ -32,7 +32,7 @@ from shared.prompts import single_turn_messages
 from shared.rabbitmq import RabbitMQClient
 from shared.utils import model_to_queue
 
-_CONSUMED_FIELDS = {"prompt", "messages", "model", "num_ctx", "max_tokens", "session_id", "turn"}
+_CONSUMED_FIELDS = {"prompt", "messages", "model", "num_ctx", "max_tokens", "session_id", "turn", "lease"}
 _ROLES = {"system", "user", "assistant"}
 
 _TURN_CONTEXT_FIELDS = ("rag_variant", "recent_turns", "retrieved_chunk_ids")
@@ -169,8 +169,29 @@ async def publish_for_indexing(turn_id: int) -> None:
         print(f" [!] turn {turn_id} not sent for indexing: {type(e).__name__}: {e}")
 
 
+async def release_conversation(payload: dict) -> None:
+    """Ends the router's claim on the conversation (payload `lease`), after the turn is stored, so
+    the next prompt sees it. Best effort: if it fails the claim still ends at its deadline."""
+    if not (payload.get("lease") and payload.get("session_id")):
+        return
+    try:
+        async with get_session() as session:
+            await ChatSessionRepository(session).release(uuid.UUID(str(payload["session_id"])),
+                                                         str(payload["lease"]))
+    except Exception as e:
+        print(f" [!] conversation {payload['session_id']} not released: {type(e).__name__}: {e}")
+
+
 async def handle_request(payload: dict, model: ServedModel) -> dict:
-    """A request from worker.<model>: the queue decides the model."""
+    """A request from worker.<model>: the queue decides the model. Whatever happens, the
+    conversation is released at the end (the turn, if any, is stored by then)."""
+    try:
+        return await answer(payload, model)
+    finally:
+        await release_conversation(payload)
+
+
+async def answer(payload: dict, model: ServedModel) -> dict:
     messages = messages_from_payload(payload)
     num_ctx, max_tokens = limits_from_payload(payload, model)
 

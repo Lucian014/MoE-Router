@@ -16,11 +16,21 @@ DEADLINE_HEADER = "x-deadline-ms"
 
 
 class RpcError(Exception):
-    """The remote side (router or worker) answered with an error reply."""
+    """The remote side (router or worker) answered with an error reply. `code` says what kind of
+    error when the replier gave one (e.g. "conflict"), so the gateway can pick the HTTP status."""
+
+    def __init__(self, message: str, code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class RpcTimeout(Exception):
     """No reply arrived before the deadline."""
+
+
+def describe(e: BaseException) -> str:
+    """An exception as text that is never empty: httpx.ReadTimeout and friends have no message."""
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
 
 def _now_ms() -> int:
@@ -103,7 +113,7 @@ class RabbitMQClient:
             future.set_exception(RpcError(f"invalid reply: {e}"))
             return
         if (message.headers or {}).get(STATUS_HEADER) == "error":
-            future.set_exception(RpcError(body.get("error", "unknown error")))
+            future.set_exception(RpcError(body.get("error", "unknown error"), code=body.get("code")))
         else:
             future.set_result(body)
 
@@ -150,10 +160,15 @@ class RabbitMQClient:
             routing_key=message.reply_to,
         )
 
-    async def reply_error(self, message: aio_pika.abc.AbstractIncomingMessage, error: str):
-        """Answer the original caller with an error, so it fails fast instead of timing out."""
+    async def reply_error(self, message: aio_pika.abc.AbstractIncomingMessage, error: str,
+                          code: str | None = None):
+        """Answer the original caller with an error, so it fails fast instead of timing out.
+        `code` reaches the caller as RpcError.code."""
+        body = {"error": error, "task_id": message.correlation_id}
+        if code:
+            body["code"] = code
         try:
-            await self._reply(message, {"error": error, "task_id": message.correlation_id}, error=True)
+            await self._reply(message, body, error=True)
         except Exception as e:
             print(f"[!] Could not send error reply for {message.correlation_id}: {e}")
 
@@ -252,8 +267,8 @@ class RabbitMQClient:
                     payload = json.loads(message.body.decode())
                     result = await handler_func(payload)  # Call custom logic
                 except Exception as e:
-                    print(f"[!] {message.correlation_id}: handler failed: {e}")
-                    await self.reply_error(message, str(e))
+                    print(f"[!] {message.correlation_id}: handler failed: {describe(e)}")
+                    await self.reply_error(message, describe(e))
                     return
                 try:
                     await self._reply(message, result)

@@ -16,6 +16,7 @@ their deadline) instead of being dropped. Where a model runs: `models.inference_
 2. `engine.chat(...)` through `src/engine/` (ollama | vllm)
 3. stores the turn (W1): session row, turn, routing state, in one transaction; the ORIGINAL prompt,
    not the context
+   then releases the conversation (`lease` from the router), even when the request failed
 4. publishes `{turn_id}` to `MEMORY_QUEUE` for indexing (fire-and-forget; `--reindex` catches misses)
 5. replies to the gateway (`reply_to`, `correlation_id`) with the answer + the routing metadata
 

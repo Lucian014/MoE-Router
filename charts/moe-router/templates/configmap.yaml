@@ -18,5 +18,6 @@ data:
   # the embedding model: the memory service embeds the chunks, the router the query, with the same one
   EMBEDDING_HOST: {{ .Values.memory.embeddingHost | default (include "moe.ollama.url" .) | quote }}
   EMBEDDING_MODEL: {{ .Values.memory.embeddingModel | quote }}
-  EMBEDDING_KEEP_ALIVE: {{ .Values.memory.embeddingKeepAlive | quote }}
+  # ollama.residentModels: the embedding model is never unloaded either (-1m = forever)
+  EMBEDDING_KEEP_ALIVE: {{ ternary "-1m" .Values.memory.embeddingKeepAlive (eq (include "moe.ollama.residentEmbedding" .) "true") | quote }}
   {{- end }}

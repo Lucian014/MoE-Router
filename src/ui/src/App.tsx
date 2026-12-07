@@ -32,6 +32,7 @@ function errorText(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 504) return `Modelul nu a răspuns la timp (504). ${e.message}`;
     if (e.status === 502) return `Routerul sau workerul a răspuns cu o eroare (502). ${e.message}`;
+    if (e.status === 409) return "Conversația are deja o întrebare în lucru. Așteaptă răspunsul, apoi trimite din nou.";
     if (e.status === 503) return "Gateway-ul nu e conectat la RabbitMQ (503). Încearcă din nou peste câteva secunde.";
     return `Eroare ${e.status}: ${e.message}`;
   }

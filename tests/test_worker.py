@@ -135,6 +135,62 @@ def test_a_failed_store_still_answers(fake, monkeypatch, error):
     assert (reply["response"], reply["turn"]) == ("ok", None)
 
 
+def released(monkeypatch):
+    calls = []
+
+    async def release(payload):
+        calls.append(payload.get("lease"))
+
+    monkeypatch.setattr(worker, "release_conversation", release)
+    return calls
+
+
+def test_the_conversation_is_released_after_the_turn_is_stored(fake, monkeypatch):
+    order = []
+
+    async def store(*_):
+        order.append("stored")
+        return 1, 7
+
+    async def release(payload):
+        order.append(("released", payload["lease"]))
+
+    monkeypatch.setattr(worker, "store_turn", store)
+    monkeypatch.setattr(worker, "release_conversation", release)
+    monkeypatch.setattr(worker, "MEMORY_QUEUE", "")
+    reply = handle({"prompt": "q", "session_id": "sid", "lease": "c1"})
+    assert order == ["stored", ("released", "c1")]
+    assert "lease" not in reply["routing"]
+
+
+def test_a_failed_generation_still_releases_the_conversation(fake, monkeypatch):
+    calls = released(monkeypatch)
+
+    async def boom(**_):
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr(fake, "chat", boom)
+    with pytest.raises(RuntimeError):
+        handle({"prompt": "q", "session_id": "sid", "lease": "c1"})
+    assert calls == ["c1"]
+
+
+def test_an_invalid_payload_still_releases_the_conversation(fake, monkeypatch):
+    calls = released(monkeypatch)
+    with pytest.raises(ValueError):
+        handle({"prompt": "", "session_id": "sid", "lease": "c1"})
+    assert calls == ["c1"]
+
+
+def test_release_needs_a_lease_and_a_session(monkeypatch):
+    def no_db():
+        raise AssertionError("no database call expected")
+
+    monkeypatch.setattr(worker, "get_session", no_db)
+    asyncio.run(worker.release_conversation({"prompt": "q", "session_id": "sid"}))
+    asyncio.run(worker.release_conversation({"prompt": "q", "lease": "c1"}))
+
+
 def test_the_queue_decides_the_model(fake):
     reply = handle({"prompt": "q", "model": "another:7b"})
     assert fake.calls[0]["model"] == "gemma3:1b"
@@ -290,3 +346,12 @@ def test_new_limits_apply_without_a_new_consumer(registry):
     m = worker.MODELS["gemma3:1b"]
     assert (m.context_window, m.max_output_tokens) == (8192, 1024)
     assert mq.channels == 1
+
+
+def test_error_replies_are_never_empty():
+    # httpx.ReadTimeout (the engine's 240 s timeout) has no message: the gateway got "" (load test)
+    import httpx
+
+    from shared.rabbitmq import describe
+    assert describe(httpx.ReadTimeout("")) == "ReadTimeout"
+    assert describe(ValueError("bad prompt")) == "ValueError: bad prompt"
