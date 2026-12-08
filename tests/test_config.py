@@ -30,7 +30,7 @@ def test_postgres_defaults(monkeypatch):
     monkeypatch.setenv("POSTGRES_USER", "u")
     monkeypatch.setenv("POSTGRES_PASSWORD", "p")
     s = PostgresSettings()
-    assert (s.host, s.port, s.db) == ("postgres", 5432, "model_registry")
+    assert (s.host, s.port, s.db) == ("postgres", 5432, "moe_router")
 
 
 def test_postgres_user_and_password_are_required():
@@ -45,7 +45,7 @@ def test_postgres_url_escapes_special_characters(monkeypatch):
     monkeypatch.setenv("POSTGRES_PASSWORD", "p%@/:x")
     s = PostgresSettings()
     assert s.sync_url.render_as_string(hide_password=False) == \
-        "postgresql+psycopg2://u:p%25%40%2F%3Ax@postgres:5432/model_registry"
+        "postgresql+psycopg2://u:p%25%40%2F%3Ax@postgres:5432/moe_router"
     assert s.async_url.drivername == "postgresql+asyncpg"
     assert s.async_url.password == "p%@/:x"
 
@@ -72,13 +72,13 @@ def test_router_and_classifier_defaults():
         (None, None, "cpu", 0.5)
 
 
-def test_checkpoint_settings_require_a_token(monkeypatch):
-    with pytest.raises(ValidationError, match="HF_TOKEN"):
-        config.CheckpointSettings()
-    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+def test_checkpoint_settings_need_no_token_and_pin_the_commits(monkeypatch):
     s = config.CheckpointSettings()
-    assert (s.checkpoint_dir, s.domain_repo, s.domain_revision) == ("/checkpoints", "Lucian04/laya-domain-v4", "main")
-    assert "hf_secret" not in repr(s)
+    assert (s.hf_token, s.checkpoint_dir, s.domain_repo) == (None, None, "Lucian04/laya-domain-v4")
+    assert (s.domain_revision, s.complexity_revision) == (config.DOMAIN_REVISION, config.COMPLEXITY_REVISION)
+    assert all(len(r) == 40 for r in (s.domain_revision, s.complexity_revision))     # commits, not branches
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")                                     # a private fork
+    assert "hf_secret" not in repr(config.CheckpointSettings())
 
 
 def test_classifier_threshold_is_parsed_as_float(monkeypatch):

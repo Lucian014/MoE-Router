@@ -1,12 +1,16 @@
+# Only src/ and the requirements files go into the image (Dockerfile).
 src/router/checkpoints/
 research/
+charts/
+compose/
+docs/
+tests/
 **/__pycache__/
 **/*.pyc
 .git/
 .github/
 .venv/
 .idea/
-tests/
 **/.env
 **/.env.*
 **/node_modules

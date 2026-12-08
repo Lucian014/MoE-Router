@@ -1,0 +1,10 @@
+apiVersion: v2
+name: moe-router
+description: OpenAI-compatible router that sends each request to the right model, with per-user conversation memory
+type: application
+# chart version (bump on chart changes) and the default image tag (the app release)
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/Lucian014/MoE-Router
+sources:
+  - https://github.com/Lucian014/MoE-Router

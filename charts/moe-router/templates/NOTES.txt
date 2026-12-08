@@ -1,0 +1,31 @@
+MoE Router {{ .Chart.AppVersion }}: release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+The pods start once the schema is migrated and the classifiers are loaded:
+  kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "moe.fullname" . }}-router --all-containers
+
+Inside the cluster: http://{{ include "moe.fullname" . }}-router.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/v1  (OpenAI-compatible, model "auto")
+{{- if .Values.route.enabled }}
+Outside: the Route {{ include "moe.fullname" . }}-router (oc get route -n {{ .Release.Namespace }})
+{{- end }}
+From your machine:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "moe.fullname" . }}-router 8080:{{ .Values.service.port }}
+  curl localhost:8080/ready
+  curl localhost:8080/v1/models -H 'authorization: Bearer <key>'
+{{- if eq .Values.auth.mode "trusted" }}
+
+auth.mode=trusted: every key that reaches the router is accepted (each one its own user).
+{{- if .Values.networkPolicy.enabled }}
+Only these may connect (networkPolicy.from): make sure that is the gateway that checks the keys:
+{{ toYaml .Values.networkPolicy.from | indent 2 }}
+{{- else }}
+WARNING: networkPolicy.enabled=false: any pod that reaches the Service can make up keys.
+{{- end }}
+{{- else if eq .Values.auth.mode "keys" }}
+
+A key for a user (printed once):
+  kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "moe.fullname" . }}-router -- python -m moe_router keys create <user>
+{{- end }}
+
+The models: the ConfigMap {{ include "moe.fullname" . }}-registry (values `registry`); a change is picked up
+within about a minute, no restart. Check it: kubectl logs ... | grep registry

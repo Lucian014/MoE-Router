@@ -1,0 +1,32 @@
+{{- /* The router's settings as env vars (src/moe_router/settings.py, src/shared/config.py);
+       the credentials come from Secrets (moe.envFrom). */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "moe.fullname" . }}-config
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+data:
+  MOE_ROUTER_REGISTRY: /etc/moe-router/registry.yaml
+  MOE_ROUTER_PORT: "8080"
+  MOE_ROUTER_AUTH: {{ .Values.auth.mode | quote }}
+  MOE_ROUTER_KEY_CACHE_SECONDS: {{ .Values.auth.keyCacheSeconds | quote }}
+  MOE_ROUTER_MEMORY: {{ .Values.memory.enabled | quote }}
+  # false: a Deployment of its own indexes the turns (memory.indexer.separate)
+  MOE_ROUTER_INDEXER: {{ not .Values.memory.indexer.separate | quote }}
+  MOE_ROUTER_SHUTDOWN_GRACE_SECONDS: {{ .Values.shutdownGraceSeconds | quote }}
+  CLASSIFIER_DEVICE: {{ .Values.classifiers.device | quote }}
+  COMPLEXITY_THRESHOLD: {{ .Values.classifiers.complexityThreshold | quote }}
+  OMP_NUM_THREADS: {{ .Values.classifiers.threads | quote }}
+  CHECKPOINT_DIR: /checkpoints
+  {{- if include "moe.usesDatabase" . }}
+  POSTGRES_HOST: {{ include "moe.postgres.host" . | quote }}
+  POSTGRES_PORT: {{ include "moe.postgres.port" . | quote }}
+  {{- end }}
+  {{- if .Values.memory.enabled }}
+  EMBEDDING_URL: {{ .Values.memory.embedding.url | quote }}
+  EMBEDDING_MODEL: {{ .Values.memory.embedding.model | quote }}
+  {{- end }}
+  {{- range $name, $value := .Values.env }}
+  {{ $name }}: {{ $value | quote }}
+  {{- end }}

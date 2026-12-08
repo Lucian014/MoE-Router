@@ -13,14 +13,19 @@ moe_router/app.py -- the HTTP API (OpenAI-compatible).
                                 chat-completions body or {"prompt": "..."})
     GET  /v1/models             "auto" + every enabled model, with its categories, tier and whether
                                 its server answers (field `moe_router`)
+    /v1/conversations           conversations the router remembers (MOE_ROUTER_MEMORY=true):
+                                conversations.py
     GET  /health                liveness: the process answers
-    GET  /ready                 readiness: a registry is loaded and the classifiers are ready
+    GET  /ready                 readiness: a registry is loaded, the classifiers are ready (and
+                                the database answers, when keys or memory are on)
 
-Stateless: the client sends the whole conversation, the router keeps nothing (memory: stage 3).
+/v1/chat/completions is stateless: the client sends the whole conversation. With
+MOE_ROUTER_AUTH=keys every /v1 request needs `Authorization: Bearer <key>` (auth.py).
 
 Background tasks: the registry file is re-read every MOE_ROUTER_RELOAD_SECONDS and swapped in
 when it changed and is valid (an invalid one is logged and the previous registry kept); every
-model's server is checked every MOE_ROUTER_HEALTH_SECONDS (health.py).
+model's server is checked every MOE_ROUTER_HEALTH_SECONDS (health.py); with memory, the indexer
+runs here too unless MOE_ROUTER_INDEXER=false (indexing.py).
 """
 from __future__ import annotations
 
@@ -33,11 +38,14 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 
+from moe_router.auth import KeyStore, Principal, bearer_token
+from moe_router.errors import ApiError, openai_error
 from moe_router.health import HealthMonitor
 from moe_router.proxy import Unavailable, Upstreams
 from moe_router.registry import AUTO, Model, Registry, RegistryError, load_registry, parse_registry
@@ -73,10 +81,14 @@ class Routed:
 
 
 class State:
-    def __init__(self, settings: Settings, monitor: HealthMonitor, upstreams: Upstreams):
+    def __init__(self, settings: Settings, monitor: HealthMonitor, upstreams: Upstreams,
+                 keys: KeyStore | None = None):
         self.settings = settings
         self.monitor = monitor
         self.upstreams = upstreams
+        self.keys = keys                            # None: MOE_ROUTER_AUTH=none
+        self.conversations = None                   # Conversations, with memory on
+        self.indexer = None                         # Indexer, when it runs in this process
         self.registry: Registry | None = None
         self.registry_error: str | None = None      # the last rejected version of the file
         self._rejected: str | None = None           # its digest: logged once, not on every poll
@@ -85,13 +97,14 @@ class State:
         self._classify_lock = threading.Lock()
 
     # ---------------------------------------------------------------- routing
-    def _predict(self, text: str):
+    def predict(self, text: str):
+        """The classifiers, one call at a time (call it from a thread)."""
         with self._classify_lock:
             return self.classify(text)
 
     async def route(self, registry: Registry, text: str) -> Routed:
         t = time.perf_counter()
-        domain, complexity = await asyncio.to_thread(self._predict, text)
+        domain, complexity = await asyncio.to_thread(self.predict, text)
         classify_ms = round((time.perf_counter() - t) * 1000, 1)
         model, reason = registry.select(domain.category, complexity.level, self.monitor.up(registry))
         return Routed(model, reason, domain, complexity, classify_ms)
@@ -167,22 +180,35 @@ def last_user_text(messages: list) -> str | None:
     return None
 
 
-def openai_error(status: int, message: str, type_: str = "invalid_request_error", code: str | None = None,
-                 headers: dict | None = None) -> JSONResponse:
-    return JSONResponse({"error": {"message": message, "type": type_, "param": None, "code": code}},
-                        status_code=status, headers=headers)
-
-
 def _r(x: float | None, digits: int = 4) -> float | None:
     return None if x is None else round(x, digits)
 
 
+async def database_error() -> str | None:
+    """None when Postgres answers, else why not."""
+    from sqlalchemy import text
+
+    from database import get_session
+    try:
+        async with asyncio.timeout(3):
+            async with get_session() as session:
+                await session.execute(text("SELECT 1"))
+    except Exception as e:
+        return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+    return None
+
+
 def create_app(settings: Settings | None = None, classifier: Callable[[], Classify] = laya_classifier,
-               monitor: HealthMonitor | None = None, upstreams: Upstreams | None = None) -> FastAPI:
+               monitor: HealthMonitor | None = None, upstreams: Upstreams | None = None,
+               keys: KeyStore | None = None, embedder=None) -> FastAPI:
+    """`keys` and `embedder` replace the database's key lookup and the EMBEDDING_* client (tests)."""
     settings = settings or get_settings()
+    if keys is None:
+        keys = KeyStore.for_mode(settings.auth, settings.key_cache_seconds)
     state = State(settings,
                   monitor or HealthMonitor(settings.health_timeout_seconds),
-                  upstreams or Upstreams(settings.queue_timeout_seconds, settings.connect_timeout_seconds))
+                  upstreams or Upstreams(settings.queue_timeout_seconds, settings.connect_timeout_seconds),
+                  keys if settings.auth != "none" else None)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -191,9 +217,31 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
         state.use_registry(load_registry(settings.registry), "loaded")
         state.classify = await asyncio.to_thread(classifier)
         tasks = [asyncio.create_task(state.watch_registry()), asyncio.create_task(state.watch_health())]
+        memory_embedder = None
+        if settings.memory:
+            from moe_router.conversations import Conversations
+            from moe_router.indexing import Indexer, make_embedder
+            from shared.config import get_memory_settings
+
+            memory_embedder = embedder or make_embedder()
+            if settings.indexer:
+                state.indexer = Indexer(memory_embedder, get_memory_settings().max_attempts,
+                                        settings.index_poll_seconds, settings.index_lease_seconds)
+                indexer_task = asyncio.create_task(state.indexer.run())
+            state.conversations = Conversations(state, memory_embedder,
+                                                state.indexer.notify if state.indexer else None)
+            log.info("memory on: conversations at /v1/conversations, embeddings %s at %s, indexer %s",
+                     memory_embedder.model, getattr(memory_embedder, "url", "?"),
+                     "in this process" if state.indexer else "in `moe-router index`")
         try:
             yield
         finally:
+            if state.indexer is not None:
+                state.indexer.stop()
+                try:                            # the turn in progress, then it stops
+                    await asyncio.wait_for(indexer_task, 10)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
             for t in tasks:
                 t.cancel()
             for t in tasks:
@@ -201,9 +249,43 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
                     await t
             await state.monitor.close()
             await state.upstreams.close()
+            if memory_embedder is not None and hasattr(memory_embedder, "close"):
+                await memory_embedder.close()
+            if settings.uses_database:
+                from database import dispose_engine
+                await dispose_engine()
 
     app = FastAPI(title="MoE Router", lifespan=lifespan)
     app.state.router = state
+
+    @app.exception_handler(ApiError)
+    async def api_error(request: Request, e: ApiError):
+        return e.response()
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, e: RequestValidationError):
+        problems = "; ".join(f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors())
+        return openai_error(400, problems or "invalid request")
+
+    async def principal(request: Request) -> Principal | None:
+        """The key's user; None when MOE_ROUTER_AUTH=none."""
+        if state.keys is None:
+            return None
+        token = bearer_token(request.headers.get("authorization"))
+        if token is None:
+            raise ApiError(401, "no API key: send `Authorization: Bearer <key>`", code="missing_api_key")
+        try:
+            found = await state.keys.authenticate(token)
+        except Exception as e:
+            log.error("API key not checked: %s: %s", type(e).__name__, e)
+            raise ApiError(503, "the API key can't be checked right now", "server_error",
+                           code="auth_unavailable") from None
+        if found is None:
+            raise ApiError(401, "invalid or revoked API key", code="invalid_api_key")
+        request.state.principal = found
+        return found
+
+    authenticated = [Depends(principal)]
 
     @app.get("/health")
     async def health():
@@ -213,9 +295,12 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
     async def ready():
         ok = state.registry is not None and state.classify is not None
         body = {"ready": ok, "registry_error": state.registry_error}
+        if settings.uses_database:
+            body["database_error"] = await database_error()
+            ok = body["ready"] = ok and body["database_error"] is None
         return JSONResponse(body, status_code=200 if ok else 503)
 
-    @app.get("/v1/models")
+    @app.get("/v1/models", dependencies=authenticated)
     async def models():
         reg = state.registry
         data = [{"id": AUTO, "object": "model", "created": 0, "owned_by": "moe-router"}]
@@ -236,7 +321,7 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
             })
         return {"object": "list", "data": data}
 
-    @app.post("/v1/route")
+    @app.post("/v1/route", dependencies=authenticated)
     async def route(req: RouteRequest):
         if state.classify is None:
             return openai_error(503, "the classifiers are still loading", "server_error")
@@ -260,7 +345,7 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
             "classify_ms": routed.classify_ms,
         }
 
-    @app.post("/v1/chat/completions")
+    @app.post("/v1/chat/completions", dependencies=authenticated)
     async def chat_completions(request: Request):
         try:
             body = await request.json()
@@ -300,8 +385,9 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
                 continue
             reason = routed.reason if not failures else f"fallback:{failures[-1].reason}"
             headers = {**reply.headers, **routed.headers(model, reason)}
-            log.info("%s %s -> %s [%s]%s: HTTP %d, %.0f ms%s",
-                     "stream" if stream else "chat", requested, model.name, reason,
+            who = getattr(request.state, "principal", None)
+            log.info("%s%s %s -> %s [%s]%s: HTTP %d, %.0f ms%s",
+                     "stream" if stream else "chat", f" ({who.user})" if who else "", requested, model.name, reason,
                      f" {routed.domain.category}/{routed.complexity.level}" if routed.domain else "",
                      reply.status_code, (time.perf_counter() - t0) * 1000,
                      " (to the first byte)" if reply.stream else "")
@@ -315,5 +401,9 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
         return openai_error(429 if busy else 503, "no model could answer: " + "; ".join(map(str, failures)),
                             "server_error", code="model_busy" if busy else "model_unavailable",
                             headers={**routed.headers(routed.model, routed.reason), "retry-after": "1"})
+
+    if settings.memory:
+        from moe_router.conversations import add_routes
+        add_routes(app, lambda: state.conversations, principal)
 
     return app

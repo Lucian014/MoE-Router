@@ -1,0 +1,122 @@
+{{- include "moe.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "moe.fullname" . }}-router
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "moe.selectorLabels" (dict "root" . "component" "router") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "moe.labels" . | nindent 8 }}
+        app.kubernetes.io/component: router
+      annotations:
+        # a new setting or secret restarts the pods; the registry doesn't (it is re-read live)
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- include "moe.imagePullSecrets" . | nindent 6 }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # the router finishes the running requests for shutdownGraceSeconds (+ the preStop pause)
+      terminationGracePeriodSeconds: {{ add (int .Values.shutdownGraceSeconds) 15 }}
+      {{- if include "moe.usesDatabase" . }}
+      initContainers:
+        # the schema, before the router starts. Every pod runs it; a lock in Postgres lets one at
+        # a time do it (the others find nothing to do)
+        - name: migrate
+          image: {{ include "moe.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "moe_router", "db", "upgrade", "--wait", "300"]
+          envFrom:
+            {{- include "moe.envFrom" . | nindent 12 }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }
+      {{- end }}
+      containers:
+        - name: router
+          image: {{ include "moe.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "moe_router", "serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            {{- include "moe.envFrom" . | nindent 12 }}
+          # the port opens once the classifiers are loaded and the registry is valid
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: {{ div (int .Values.startupSeconds) 5 | max 1 }}
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # ready = registry loaded, classifiers loaded and, when used, Postgres answering
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            # SIGTERM only once the endpoints no longer send new requests here
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: registry
+              mountPath: /etc/moe-router
+              readOnly: true
+            {{- if .Values.classifiers.existingClaim }}
+            - name: checkpoints
+              mountPath: /checkpoints
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: registry
+          configMap:
+            name: {{ include "moe.fullname" . }}-registry
+        {{- with .Values.classifiers.existingClaim }}
+        # other classifier weights than the image's (router/classifier.py looks here first)
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: {{ . }}
+            readOnly: true
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

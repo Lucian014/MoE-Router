@@ -1,0 +1,11 @@
+{{- /* The model catalog (values.registry). Mounted as a directory, not with subPath: so the
+       kubelet updates the file in the running pods and the router re-reads it, no restart. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "moe.fullname" . }}-registry
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+data:
+  registry.yaml: |
+    {{- toYaml .Values.registry | nindent 4 }}

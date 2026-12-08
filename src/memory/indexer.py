@@ -6,10 +6,11 @@ memory/indexer.py -- index one stored turn into chunks (docs/rag-planv2.md 2, st
 The embeddings are computed outside the database transaction; the header and the chunks are then
 written in ONE transaction (W2), so a turn is either fully indexed or not at all. Idempotent: a
 turn already indexed with the current rules (chunking.index_version) and embedding model is
-skipped, so a redelivered message changes nothing; a turn indexed with older rules is replaced
+skipped, so a job taken twice changes nothing; a turn indexed with older rules is replaced
 (reindexing) -- or, when only the BM25 analyzer changed, keeps its chunks and vectors and gets
 its terms recomputed (no embedding call).
 """
+import asyncio
 from dataclasses import dataclass
 
 from database import ChunkRepository, TurnRepository, get_session
@@ -26,6 +27,15 @@ class IndexResult:
     chunks: int = 0
 
 
+def _prepare(turn) -> tuple[str, bool, list, list[list[str]]]:
+    """The CPU part (Markdown parsing, tokenizer): run in a thread, so a router that indexes
+    in-process keeps answering meanwhile."""
+    header, from_answer = extract_question(turn.user_content, turn.assistant_content)
+    drafts = chunk_turn(turn.user_content, turn.assistant_content)
+    terms = [analyze(terms_input(header, d.content)) for d in drafts]
+    return header, from_answer, drafts, terms
+
+
 async def index_turn(turn_id: int, embedder: EmbeddingClient, force: bool = False) -> IndexResult:
     async with get_session() as session:
         turn = await TurnRepository(session).get(turn_id)
@@ -37,22 +47,22 @@ async def index_turn(turn_id: int, embedder: EmbeddingClient, force: bool = Fals
     if not force and same_model and all(c.chunker_version == version for c in existing):
         return IndexResult(turn_id, "skipped", len(existing))
 
-    header, from_answer = extract_question(turn.user_content, turn.assistant_content)
     if not force and same_model and all(same_chunks(c.chunker_version) for c in existing):
+        header, _ = await asyncio.to_thread(extract_question, turn.user_content, turn.assistant_content)
+        terms = await asyncio.to_thread(lambda: [analyze(terms_input(header, c.content)) for c in existing])
         async with get_session() as session:
             chunks = ChunkRepository(session)
-            for c in existing:
-                await chunks.set_terms(c.id, analyze(terms_input(header, c.content)), version)
+            for c, t in zip(existing, terms):
+                await chunks.set_terms(c.id, t, version)
         return IndexResult(turn_id, "reanalyzed", len(existing))
 
-    drafts = chunk_turn(turn.user_content, turn.assistant_content)
+    header, from_answer, drafts, terms = await asyncio.to_thread(_prepare, turn)
     vectors = await embedder.embed([embedding_input(header, d.content) for d in drafts])
     rows = [
         dict(turn_id=turn.id, session_id=turn.session_id, turn=turn.turn, ord=d.ord, source=d.source,
              kind=d.kind, lang=d.lang, content=d.content, content_hash=d.content_hash, tokens=d.tokens,
-             terms=analyze(terms_input(header, d.content)), embedding=vector,
-             embedding_model=embedder.model, chunker_version=version)
-        for d, vector in zip(drafts, vectors)
+             terms=t, embedding=vector, embedding_model=embedder.model, chunker_version=version)
+        for d, t, vector in zip(drafts, terms, vectors)
     ]
 
     async with get_session() as session:

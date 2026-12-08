@@ -18,7 +18,7 @@ Settings (shared/config.py, ClassifierSettings), read when load_classifiers() ru
   CLASSIFIER_INPUT       edges | raw: what a classifier is given when the prompt is longer than it
                          reads (default edges: the request + the start of the document;
                          classifier_input.py)
-  HF_TOKEN               only when loading the private repos from the Hub (read by huggingface_hub)
+  The weights: in the image (Dockerfile), locally src/router/checkpoints (download_checkpoints.py)
 """
 from dataclasses import dataclass
 from pathlib import Path

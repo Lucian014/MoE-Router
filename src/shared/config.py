@@ -13,15 +13,14 @@ Variable                 Used by              Default
 -----------------------  -------------------  ------------------------------------------
 POSTGRES_HOST            memory               postgres
 POSTGRES_PORT                                 5432
-POSTGRES_DB                                   model_registry
+POSTGRES_DB                                   moe_router
 POSTGRES_USER                                 (required)
 POSTGRES_PASSWORD                             (required)
-EMBEDDING_HOST           memory               http://localhost:11434 (Ollama serving the embedding model)
-EMBEDDING_MODEL                               bge-m3
-EMBEDDING_KEEP_ALIVE                          30m
-MEMORY_MAX_ATTEMPTS                           3 (tries per turn)
-SESSION_LEASE_SECONDS    conversations        300 (how long a request may hold its conversation)
-SHORT_PROMPT_MAX_WORDS   (session routing)    3 (shorter prompts inherit the session's routing)
+EMBEDDING_URL            memory               http://localhost:11434/v1 (OpenAI-compatible: POST {url}/embeddings)
+EMBEDDING_MODEL                               bge-m3 (the name at that server; 1024 dimensions)
+EMBEDDING_API_KEY                             (none; sent as a Bearer token when set)
+MEMORY_MAX_ATTEMPTS                           3 (tries per turn, then it waits for `index --reindex`)
+SHORT_PROMPT_MAX_WORDS   conversations        3 (shorter prompts inherit the session's routing)
 DOMAIN_MIN_CONFIDENCE                         0.5 (below: ambiguous domain, inherit)
 DOMAIN_MIN_MARGIN                             0.15 (top two closer than this: ambiguous, inherit)
 RAG_RECENT_TURNS_MAX     memory (context)     20 (turns read per request; most turns kept whole)
@@ -49,12 +48,13 @@ COMPLEXITY_CHECKPOINT                         <CHECKPOINT_DIR>/laya-complexity-v
 CLASSIFIER_DEVICE                             cpu
 COMPLEXITY_THRESHOLD                          0.5
 CLASSIFIER_INPUT                              edges (long prompts: the request + the document's start; raw)
-HF_TOKEN                 download_            (required: the classifier repos are private)
-CHECKPOINT_DIR           checkpoints.py       /checkpoints (the router reads the checkpoints from here too)
-DOMAIN_REPO                                   Lucian04/laya-domain-v4
-DOMAIN_REVISION                               main (pin a commit hash for reproducible images)
-COMPLEXITY_REPO                               Lucian04/laya-complexity-v2
-COMPLEXITY_REVISION                           main
+CHECKPOINT_DIR           download_            src/router/checkpoints (the image: /checkpoints, then copied into
+                         checkpoints.py       the image; the router looks there first too)
+DOMAIN_REPO                                   Lucian04/laya-domain-v4 (public)
+DOMAIN_REVISION                               the pinned commit below (every image gets the same weights)
+COMPLEXITY_REPO                               Lucian04/laya-complexity-v2 (public)
+COMPLEXITY_REVISION                           the pinned commit below
+HF_TOKEN                                      (none; only for a private fork of the repos)
 READY_FILE               indexer              /tmp/ready (exists while it is ready)
 SHUTDOWN_GRACE_SECONDS                        25 (on SIGTERM: wait this long for in-flight work)
 """
@@ -78,6 +78,9 @@ DENSE_QUERY_MAX_TOKENS = 512            # the dense query of a prompt with no pr
 HF_NAMESPACE = "Lucian04"
 DOMAIN_CHECKPOINT_NAME = "laya-domain-v4"
 COMPLEXITY_CHECKPOINT_NAME = "laya-complexity-v2"
+# the commits the image is built with: a new classifier version = a new pin (and a new image)
+DOMAIN_REVISION = "02250b3903caf889024797b1837b81f16fdaaf6d"
+COMPLEXITY_REVISION = "8e7e13af1ecb3a5298b4ef57bc05f5ad33c0bcbd"
 
 
 class _Settings(BaseSettings):
@@ -92,7 +95,7 @@ class PostgresSettings(_Settings):
 
     host: str = "postgres"
     port: int = 5432
-    db: str = "model_registry"
+    db: str = "moe_router"
     user: str
     password: SecretStr
 
@@ -120,13 +123,13 @@ class PostgresSettings(_Settings):
 
 
 class MemorySettings(_Settings):
-    """The indexer (src/memory/): stored turns -> chunks. The router reads the EMBEDDING_*
-    settings too: the query must be embedded with the chunks' model."""
+    """The embedding model and the indexer (stored turns -> chunks). The conversations embed
+    the query with the same model: a distance between vectors of two models means nothing."""
 
-    embedding_host: str = Field("http://localhost:11434", validation_alias="EMBEDDING_HOST")
+    # any OpenAI-compatible server: vLLM, TEI, Ollama (.../v1), ...
+    embedding_url: str = Field("http://localhost:11434/v1", validation_alias="EMBEDDING_URL")
     embedding_model: str = Field(DEFAULT_EMBEDDING_MODEL, validation_alias="EMBEDDING_MODEL")
-    # keep the embedding model loaded between turns (Ollama keep_alive); it is small
-    embedding_keep_alive: str = Field("30m", validation_alias="EMBEDDING_KEEP_ALIVE")
+    embedding_api_key: SecretStr | None = Field(None, validation_alias="EMBEDDING_API_KEY")
     # tries per turn before it is given up
     max_attempts: int = Field(3, ge=1, validation_alias="MEMORY_MAX_ATTEMPTS")
 
@@ -141,10 +144,7 @@ class LifecycleSettings(_Settings):
 
 
 class RouterSettings(_Settings):
-    """Conversations: one request at a time, and which domain / complexity a turn is routed on."""
-    # one request at a time per conversation: the claim's length when the request has no deadline
-    session_lease_seconds: float = Field(300, gt=0, validation_alias="SESSION_LEASE_SECONDS")
-    # session routing (router/session_routing.py)
+    """Conversations: which domain / complexity a turn is routed on (router/session_routing.py)."""
     short_prompt_max_words: int = Field(3, ge=0, validation_alias="SHORT_PROMPT_MAX_WORDS")
     domain_min_confidence: float = Field(0.5, ge=0, le=1, validation_alias="DOMAIN_MIN_CONFIDENCE")
     domain_min_margin: float = Field(0.15, ge=0, le=1, validation_alias="DOMAIN_MIN_MARGIN")
@@ -214,15 +214,15 @@ class ClassifierSettings(_Settings):
 
 
 class CheckpointSettings(_Settings):
-    """Where router/download_checkpoints.py gets the classifiers from and puts them.
-    The repos are private: building the image needs an HF token."""
+    """Where router/download_checkpoints.py gets the classifiers from (public repos, pinned
+    commits) and puts them (None: src/router/checkpoints, next to the script)."""
 
-    hf_token: SecretStr = Field(validation_alias="HF_TOKEN")
-    checkpoint_dir: str = Field("/checkpoints", validation_alias="CHECKPOINT_DIR")
+    hf_token: SecretStr | None = Field(None, validation_alias="HF_TOKEN")
+    checkpoint_dir: str | None = Field(None, validation_alias="CHECKPOINT_DIR")
     domain_repo: str = Field(f"{HF_NAMESPACE}/{DOMAIN_CHECKPOINT_NAME}", validation_alias="DOMAIN_REPO")
-    domain_revision: str = Field("main", validation_alias="DOMAIN_REVISION")
+    domain_revision: str = Field(DOMAIN_REVISION, validation_alias="DOMAIN_REVISION")
     complexity_repo: str = Field(f"{HF_NAMESPACE}/{COMPLEXITY_CHECKPOINT_NAME}", validation_alias="COMPLEXITY_REPO")
-    complexity_revision: str = Field("main", validation_alias="COMPLEXITY_REVISION")
+    complexity_revision: str = Field(COMPLEXITY_REVISION, validation_alias="COMPLEXITY_REVISION")
 
 
 @lru_cache
