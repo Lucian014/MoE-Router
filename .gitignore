@@ -1,7 +1,6 @@
 # --- Secrets / local config ---
 .env
 .env.*
-!.env.example
 k8s/**/*secret*.yaml
 
 # --- Python ---

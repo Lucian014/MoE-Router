@@ -3,6 +3,10 @@ name: ci
 # Runs on every pull request, on every push to main (i.e. every merge) and on version tags.
 # Pushes to other branches run nothing on their own: open a (draft) PR to get CI, or start it
 # by hand for any branch (Actions -> ci -> Run workflow).
+#
+#   test ─┬─ image ─┬─ chart-install ── release-tags (pushes only)
+#         └─────────┤
+#   chart-lint ─────┘
 on:
   push:
     branches: [main]
@@ -10,36 +14,211 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Least privilege.
+# Least privilege; only the jobs that publish the image get packages: write.
 permissions:
   contents: read
 
 # A newer push to the same PR cancels the older run. Every other run gets its own group (per
-# commit): with a shared group GitHub keeps only one waiting run and drops the others.
+# commit): with a shared group GitHub keeps only one waiting run and drops the others, so a quick
+# series of merges would leave commits on main without an image.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Explicit bash = `bash -eo pipefail`: a failing command anywhere in a pipe fails the step
-# (the implicit default is `bash -e`, where only the last command of a pipe counts).
+# Explicit bash = `bash -eo pipefail`: a failing command anywhere in a pipe fails the step.
 defaults:
   run:
     shell: bash
 
+env:
+  IMAGE_NAME: moe-router
+
 jobs:
-  # The image and the Helm chart for OpenShift come with stage 4 (src/moe_router/README.md); until
-  # then CI lints and tests.
   test:
     runs-on: ubuntu-latest
+    # the database tests (marker `postgres`): tables, keys, the indexing queue, the conversations
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: moe_router
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11"      # the image's (Dockerfile)
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
       - name: ruff
         run: ruff check src tests research
       - name: pytest
+        env:
+          POSTGRES_TEST_PORT: "5432"
         run: pytest -q
+
+  # The image, built once and saved as an artifact that chart-install loads into kind.
+  # On a push it is also published to GHCR, with only the immutable sha-<commit> tag: main /
+  # latest / version tags are added by release-tags once the install test passed.
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: names
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}
+          cache-to: type=gha,mode=max,scope=${{ env.IMAGE_NAME }}
+      - name: publish (pushes only)
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker load -i "$RUNNER_TEMP/image.tar"
+          docker push "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+          compression-level: 1
+
+  # Chart checks without a cluster: lint + Kubernetes schema validation of several renders.
+  chart-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.21.4
+      - name: install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz -C /usr/local/bin kubeconform
+      - name: helm lint
+        run: helm lint charts/moe-router -f charts/moe-router/ci/ci-values.yaml
+      - name: render and validate (kubeconform)
+        run: |
+          base="--set memory.embedding.url=http://emb/v1"
+          for args in \
+            "-f charts/moe-router/ci/ci-values.yaml" \
+            "$base" \
+            "$base,auth.mode=keys,memory.indexer.separate=true,replicas=3,route.enabled=true,ingress.enabled=true,ingress.host=moe.example" \
+            "$base,postgresql.enabled=false,postgresql.external.host=db,postgresql.auth.password=x,networkPolicy.enabled=false" \
+            "--set auth.mode=none,memory.enabled=false,classifiers.existingClaim=ckpt,secretEnv.values.MODELS_API_KEY=x"
+          do
+            echo "::group::helm template $args"
+            # $args unquoted on purpose: it splits into separate helm arguments.
+            # Route is OpenShift's (route.openshift.io), not in the Kubernetes schemas.
+            # shellcheck disable=SC2086
+            helm template moe charts/moe-router $args | kubeconform -strict -summary -skip Route
+            echo "::endgroup::"
+          done
+      - name: invalid settings are refused
+        run: |
+          for args in "--set memory.embedding.url=" "--set auth.mode=none" "--set registry.models=null"; do
+            if helm template moe charts/moe-router -f charts/moe-router/ci/ci-values.yaml $args >/dev/null 2>&1; then
+              echo "::error::helm template accepted $args"; exit 1
+            fi
+          done
+
+  # A real install on a fresh kind cluster with the image of this commit (loaded from the
+  # artifact): migrations, the classifiers, keys, conversations; then an upgrade.
+  chart-install:
+    needs: [image, chart-lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NS: moe-router
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.21.4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: moe-ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}
+      - name: load the image into kind
+        run: |
+          kind load image-archive "$RUNNER_TEMP/image.tar" --name moe-ci
+          rm "$RUNNER_TEMP/image.tar"
+          echo "REPO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME" >> "$GITHUB_ENV"
+          echo "TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - name: helm install
+        run: |
+          helm install moe charts/moe-router -n "$NS" --create-namespace -f charts/moe-router/ci/ci-values.yaml \
+            --set image.repository="$REPO" --set image.tag="$TAG"
+      - name: smoke test
+        run: charts/moe-router/ci/smoke-test.sh "$NS" moe
+      - name: helm upgrade keeps the generated password
+        run: |
+          before=$(kubectl get secret -n "$NS" moe-postgres -o jsonpath='{.data.POSTGRES_PASSWORD}')
+          helm upgrade moe charts/moe-router -n "$NS" -f charts/moe-router/ci/ci-values.yaml \
+            --set image.repository="$REPO" --set image.tag="$TAG"
+          after=$(kubectl get secret -n "$NS" moe-postgres -o jsonpath='{.data.POSTGRES_PASSWORD}')
+          [ "$before" = "$after" ] || { echo "::error::helm upgrade changed the generated password"; exit 1; }
+      - name: smoke test after the upgrade
+        run: charts/moe-router/ci/smoke-test.sh "$NS" moe
+
+  # The tested image gets its readable tags: the branch (main), the version (tag v1.2.3 -> 1.2.3)
+  # and latest (main). Only a retag in the registry: nothing is rebuilt.
+  release-tags:
+    needs: chart-install
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: names
+        run: echo "REPO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REPO }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: tag the tested image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          if [ ${#args[@]} -eq 0 ]; then echo "no tags to add"; exit 0; fi
+          echo "sha-${GITHUB_SHA::7} -> ${TAGS//$'\n'/, }"
+          docker buildx imagetools create "${args[@]}" "$REPO:sha-${GITHUB_SHA::7}"

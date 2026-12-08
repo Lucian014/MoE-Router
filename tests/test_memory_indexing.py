@@ -10,7 +10,7 @@ import pytest
 from shared.memory import chunking
 from shared.memory.analyzer import analyze, strip_diacritics, version
 from shared.memory.chunking import chunk_text, chunk_turn, content_hash, embedding_input
-from shared.memory.embedding import OllamaEmbeddingClient
+from shared.memory.embedding import OllamaEmbeddingClient, OpenAIEmbeddingClient
 from shared.memory.header import build_dense_query, extract_question, select_sentences, tail_tokens
 from shared.memory.segment import Segment, segment
 from shared.memory.splitters import SPLITTERS
@@ -357,3 +357,41 @@ def test_embedding_health_needs_the_model_pulled():
     asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["bge-m3:latest"])).health())
     with pytest.raises(RuntimeError, match="not pulled"):
         asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["gemma3:1b"])).health())
+
+
+def test_openai_embeddings_come_back_in_input_order_with_the_key():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append((str(request.url), body, request.headers.get("authorization")))
+        data = [{"index": i, "embedding": [float(i)] * 3} for i in range(len(body["input"]))]
+        return httpx.Response(200, json={"data": list(reversed(data))})        # any order
+
+    async def go():
+        client = OpenAIEmbeddingClient("http://tei/v1/", "bge-m3", api_key="k", dim=3,
+                                       transport=httpx.MockTransport(handler))
+        try:
+            return await client.embed(["a", "b"]), await client.embed([])
+        finally:
+            await client.close()
+
+    vectors, empty = asyncio.run(go())
+    assert vectors == [[0.0] * 3, [1.0] * 3] and empty == []
+    assert seen == [("http://tei/v1/embeddings", {"model": "bge-m3", "input": ["a", "b"]}, "Bearer k")]
+
+
+def test_openai_embeddings_of_another_size_are_an_error():
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1] * 4}]}))
+    client = OpenAIEmbeddingClient("http://e/v1", "small-model", dim=3, transport=transport)
+    with pytest.raises(RuntimeError, match="4 dimensions.*stores 3"):
+        asyncio.run(client.embed(["a"]))
+
+
+def test_openai_embedding_health_needs_the_model_served():
+    def models(ids):
+        return httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [{"id": i} for i in ids]}))
+
+    asyncio.run(OpenAIEmbeddingClient("http://e/v1", "bge-m3", transport=models(["bge-m3:latest"])).health())
+    with pytest.raises(RuntimeError, match="not served"):
+        asyncio.run(OpenAIEmbeddingClient("http://e/v1", "bge-m3", transport=models(["e5"])).health())

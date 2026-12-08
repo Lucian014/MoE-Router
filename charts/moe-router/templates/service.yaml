@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "moe.fullname" . }}-router
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+  selector:
+    {{- include "moe.selectorLabels" (dict "root" . "component" "router") | nindent 4 }}
+{{- with .Values.route }}
+{{- if .enabled }}
+---
+# OpenShift Route: https://<host>/v1/... -> the router
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "moe.fullname" $ }}-router
+  labels:
+    {{- include "moe.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: router
+  annotations:
+    # long answers and streams
+    haproxy.router.openshift.io/timeout: 10m
+spec:
+  {{- with .host }}
+  host: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ include "moe.fullname" $ }}-router
+  port:
+    targetPort: http
+  {{- with .tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- with .Values.ingress }}
+{{- if .enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "moe.fullname" $ }}-router
+  labels:
+    {{- include "moe.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: router
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - {{- with .host }}
+      host: {{ . | quote }}
+      {{- end }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "moe.fullname" $ }}-router
+                port:
+                  name: http
+{{- end }}
+{{- end }}

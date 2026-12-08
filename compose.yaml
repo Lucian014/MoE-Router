@@ -1,0 +1,64 @@
+# The router on one machine: Postgres (pgvector) + the router image; the models and the
+# embedding model come from the machine's Ollama (or any OpenAI-compatible server).
+#
+#     docker compose up --build                    # or: podman compose up --build (the classifiers are in the image)
+#     curl localhost:8080/ready
+#     curl localhost:8080/v1/models -H 'authorization: Bearer any-key'
+#
+# The models: compose/registry.yaml, re-read when you edit it (no restart).
+# The router uses the machine's network (network_mode: host), so localhost:11434 reaches
+# Ollama as it is; it listens on 127.0.0.1 only. auth trusted: any key works, one user per key.
+name: moe-router
+
+x-router: &router
+  image: moe-router:local
+  build: .
+  network_mode: host
+  environment:
+    POSTGRES_HOST: localhost
+    POSTGRES_PORT: ${POSTGRES_PORT:-55432}
+    POSTGRES_USER: moe
+    POSTGRES_PASSWORD: moe
+    POSTGRES_DB: moe_router
+    MOE_ROUTER_HOST: 127.0.0.1
+    MOE_ROUTER_PORT: ${ROUTER_PORT:-8080}
+    MOE_ROUTER_AUTH: trusted
+    MOE_ROUTER_MEMORY: "true"
+    EMBEDDING_URL: ${EMBEDDING_URL:-http://localhost:11434/v1}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+
+services:
+  postgres:
+    image: docker.io/pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: moe
+      POSTGRES_PASSWORD: moe
+      POSTGRES_DB: moe_router
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U moe -d moe_router"]
+      interval: 2s
+      retries: 30
+
+  # the schema, then exits (the chart does the same in an init container)
+  migrate:
+    <<: *router
+    command: ["python", "-m", "moe_router", "db", "upgrade", "--wait", "60"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  router:
+    <<: *router
+    volumes:
+      - ./compose:/etc/moe-router:ro                  # registry.yaml
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  pgdata:

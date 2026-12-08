@@ -1,12 +1,13 @@
 # memory
 
-Indexing: stored turns become searchable chunks. The process that runs it (a job queue in
-Postgres, `moe-router index`) comes with the conversations (stage 3, `src/moe_router/README.md`).
+Indexing: stored turns become searchable chunks. The queue and the process around it (the
+`index_jobs` table, inside `moe-router serve` or as `moe-router index`) are in
+`src/moe_router/indexing.py`.
 
 ```
 {turn_id} -> index_turn():
     turn from Postgres -> header (extract_question) -> chunks (chunk_turn)
-    -> embeddings (bge-m3 on Ollama) + BM25 terms (analyze)
+    -> embeddings (EMBEDDING_URL, bge-m3) + BM25 terms (analyze)        (the CPU parts in a thread)
     -> one transaction: old chunks deleted, header set, chunks inserted   (W2)
 ```
 

@@ -3,7 +3,7 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import create_engine, pool, text
 
 # Make the `database` package importable when Alembic is invoked from
 # database/. parents[0]=migrations/, parents[1]=database/, parents[2]=the
@@ -20,6 +20,9 @@ from database.base import Base  # noqa: E402
 from shared.config import get_postgres_settings  # noqa: E402
 
 config = context.config
+
+# any fixed number, the same in every process that migrates this database
+MIGRATION_LOCK = 0x6D6F65  # "moe"
 
 # The URL comes from shared.config instead of alembic.ini, so migrations honor the
 # same POSTGRES_* env vars as the running application. It is passed straight to
@@ -49,13 +52,17 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations against a live DB connection."""
+    """Run migrations against a live DB connection.
+
+    Several at once are safe: every router pod migrates in an init container, and the advisory
+    lock makes the others wait until the first one is done (they then find nothing to do)."""
     connectable = create_engine(get_postgres_settings().sync_url, poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK})
             context.run_migrations()
 
 
