@@ -1,12 +1,10 @@
 """Start-up retries, readiness file and engine health parsing -- no broker needed."""
 import asyncio
-import socket
 import time
 
 import pytest
 
 from shared.lifecycle import Stopped, retry, set_ready
-from shared.rabbitmq import RabbitMQClient
 from shared.utils import model_is_listed
 
 
@@ -77,38 +75,7 @@ def test_set_ready(tmp_path):
     set_ready(str(f), False)             # no error when already gone
 
 
-# ------------------------------------------------------------------ RabbitMQ connect retries
-def _closed_port() -> int:
-    with socket.socket() as s:           # a port nothing listens on
-        s.bind(("localhost", 0))
-        return s.getsockname()[1]
-
-
-def test_connect_gives_up_after_max_retries():
-    client = RabbitMQClient("localhost", "u", "p", port=_closed_port())
-    t0 = time.perf_counter()
-    with pytest.raises(RuntimeError, match="Failed to connect to RabbitMQ"):
-        run(client.connect(service_name="test", max_retries=2))   # 1 s backoff in between
-    assert 0.9 < time.perf_counter() - t0 < 5
-
-
-def test_connect_retries_default_comes_from_settings():
-    client = RabbitMQClient("localhost", "u", "p", port=_closed_port(), connect_retries=1)
-    with pytest.raises(RuntimeError):
-        run(client.connect(service_name="test"))
-
-
-def test_connect_is_aborted_by_the_stop_event():
-    async def scenario():
-        stop = asyncio.Event()
-        client = RabbitMQClient("localhost", "u", "p", port=_closed_port())   # 0 = forever
-        asyncio.get_running_loop().call_later(0.3, stop.set)
-        with pytest.raises(Stopped):
-            await client.connect(service_name="test", stop_event=stop)
-    run(scenario())
-
-
-# ------------------------------------------------------------------ engine health
+# ------------------------------------------------------------------ the embedding model is pulled
 @pytest.mark.parametrize("model, names, expected", [
     ("gemma3:1b", ["gemma3:1b", "qwen2.5:3b"], True),
     ("gemma3:4b", ["gemma3:1b"], False),

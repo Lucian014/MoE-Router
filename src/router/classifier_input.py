@@ -4,7 +4,7 @@ router/classifier_input.py -- what the classifiers are given when a prompt is lo
 A Laya classifier reads max_len tokens (512), of which up to head_max_len (256) are its question and
 options: the prompt gets the rest, ~250 tokens, and Laya keeps the START of a longer prompt without a
 warning. A pasted document with the request written after it ("<article>\n\nRezumă textul de mai
-sus.") is then classified on the article alone (scripts/classifier_eval/long_prompts.py: 42% correct
+sus.") is then classified on the article alone (research/classifier_eval/long_prompts.py: 42% correct
 on prose documents with the request at the end).
 
     edges   (CLASSIFIER_INPUT=edges, the default)

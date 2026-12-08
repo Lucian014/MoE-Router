@@ -1,5 +1,7 @@
 # Plan RAG pentru contextul comun al sesiunilor
 
+> Designul memoriei din versiunea cu cozi (tag `licenta-v1`: gateway → RabbitMQ → router → worker). Logica de memorie (`shared/memory/`, tabelele) rămâne aceeași în router-ul portabil; ce ține de cozi, worker și chart-ul vechi e doar istoric.
+
 Adaptarea *Contextual Retrieval* (Anthropic, 2024) la MoE-Router: memorie de conversație comună tuturor modelelor, Ollama pe CPU (vLLM pe GPU mai târziu), Postgres + pgvector, indexare asincronă. Mai multe versiuni de RAG, comparate pe același set de date, pentru evaluarea din licență.
 
 ---
@@ -149,7 +151,7 @@ Motivul: clasificatoarele au fost antrenate pe prompt-uri individuale, iar pe �
 
 **Prompt-urile lungi** (`router/classifier_input.py`, `CLASSIFIER_INPUT`): un clasificator Laya citește `max_len` = 512 tokeni, din care până la 256 sunt întrebarea și opțiunile, deci din prompt ~248. Laya păstrează **începutul** unui prompt mai lung, fără avertisment: la „<articol> … Rezumă textul de mai sus” clasificatorul vede doar articolul. Cu `edges` (implicit), un prompt care încape rămâne neschimbat, iar unul mai lung devine primul și/sau ultimul paragraf scurt (≤ 60 de tokeni, adică cererea, de obicei) + începutul restului. Fără paragraf scurt la capete: începutul + „[…]” + finalul. Regula folosește doar forma (linii goale, lungimea paragrafelor), deci nu depinde de limbă. Pe tură se salvează `classifier_input`: `full`, `edges` sau `cut` (`CLASSIFIER_INPUT=raw`).
 
-Măsurat cu `scripts/classifier_eval/long_prompts.py` (13 cereri, documente text / cod / log de 200–2000 de tokeni, cererea la început sau la final): 81% → 97% domeniu corect; pe documente text cu cererea la final 42% → 94%; fără pierderi cu cererea la început; latența scade (~670 față de ~950 ms). `predict_long` din Laya (ferestre suprapuse) a dat 69%: fereastra cea mai sigură e una de document, nu cea cu cererea.
+Măsurat cu `research/classifier_eval/long_prompts.py` (13 cereri, documente text / cod / log de 200–2000 de tokeni, cererea la început sau la final): 81% → 97% domeniu corect; pe documente text cu cererea la final 42% → 94%; fără pierderi cu cererea la început; latența scade (~670 față de ~950 ms). `predict_long` din Laya (ferestre suprapuse) a dat 69%: fereastra cea mai sigură e una de document, nu cea cu cererea.
 
 ### 4.2 Header-ul turei (`extract_question`)
 
@@ -342,9 +344,9 @@ Ipoteza de verificat: pe CPU, V2 are cel mai bun raport calitate/cost, iar conte
 - indexare: timp per tură, apeluri LLM per tură
 - rutare: acuratețe pe conversații de mai multe ture, cu și fără moștenire
 
-**Harness offline** (principalul mod de evaluare, `scripts/rag_eval/run.py`): apelează direct funcțiile din `src/shared/memory/`, fără RabbitMQ, Postgres sau cluster. Doar R2 diferă: distanța cosinus se calculează în Python, cu aceeași formulă ca pgvector (query-ul SQL e acoperit de testele pe Postgres). Embedding-urile se cache-uiesc pe disc, deci o rulare nouă embed-uiește doar ce e nou. Indexează o dată toate reprezentările și rulează preset × top-k × ablație × model (mic / mare, prin `context_window`). Rezultatele includ lungimea sesiunii și tipul întrebării. Setul de date e în YAML (`scripts/rag_eval/data/sessions/`), câte un fișier per conversație, ca textele lungi și codul să rămână lizibile la verificarea manuală.
+**Harness offline** (principalul mod de evaluare, `research/rag_eval/run.py`): apelează direct funcțiile din `src/shared/memory/`, fără RabbitMQ, Postgres sau cluster. Doar R2 diferă: distanța cosinus se calculează în Python, cu aceeași formulă ca pgvector (query-ul SQL e acoperit de testele pe Postgres). Embedding-urile se cache-uiesc pe disc, deci o rulare nouă embed-uiește doar ce e nou. Indexează o dată toate reprezentările și rulează preset × top-k × ablație × model (mic / mare, prin `context_window`). Rezultatele includ lungimea sesiunii și tipul întrebării. Setul de date e în YAML (`research/rag_eval/data/sessions/`), câte un fișier per conversație, ca textele lungi și codul să rămână lizibile la verificarea manuală.
 
-**Cap-coadă în cluster**, pentru 2–3 preseturi finale (`scripts/rag_eval/cluster_eval.py`): `/generate` acceptă un câmp `variant` (numele presetului), luat în considerare doar dacă `ALLOW_VARIANT_OVERRIDE=true`, setat în mediul de test. Conversațiile **nu** se rejoacă prin modele, pentru că răspunsurile s-ar schimba și citatele gold n-ar mai exista. Fiecare conversație se scrie în Postgres așa cum e, se indexează cu codul serviciului `memory`, apoi, pentru fiecare întrebare × variantă, sesiunea se clonează în SQL (ture + chunk-uri, fără embedding din nou) și întrebarea merge prin gateway. Varianta efectivă se salvează pe tură (`rag_variant`), iar prezența gold-ului rezultă din `recent_turns` și `retrieved_chunk_ids`. Routere separate, fiecare cu coada lui, sunt necesare doar pentru diferențe care nu se pot schimba per request (alt checkpoint de clasificator). Două routere diferite nu se pun niciodată pe aceeași coadă.
+**Cap-coadă în cluster**, pentru 2–3 preseturi finale (`research/rag_eval/cluster_eval.py`): `/generate` acceptă un câmp `variant` (numele presetului), luat în considerare doar dacă `ALLOW_VARIANT_OVERRIDE=true`, setat în mediul de test. Conversațiile **nu** se rejoacă prin modele, pentru că răspunsurile s-ar schimba și citatele gold n-ar mai exista. Fiecare conversație se scrie în Postgres așa cum e, se indexează cu codul serviciului `memory`, apoi, pentru fiecare întrebare × variantă, sesiunea se clonează în SQL (ture + chunk-uri, fără embedding din nou) și întrebarea merge prin gateway. Varianta efectivă se salvează pe tură (`rag_variant`), iar prezența gold-ului rezultă din `recent_turns` și `retrieved_chunk_ids`. Routere separate, fiecare cu coada lui, sunt necesare doar pentru diferențe care nu se pot schimba per request (alt checkpoint de clasificator). Două routere diferite nu se pun niciodată pe aceeași coadă.
 
 ---
 
@@ -410,7 +412,7 @@ Fiecare pas se termină cu teste și un criteriu clar de „gata”. Pașii 1–
 Implementat: `dataset.py` (încărcare + verificare: fiecare citat există și cade într-un chunk), `harness.py`, `run.py`, `report.py`, `generate.py` (răspunsurile unei conversații noi scrise de un model mare, întrebările de mână), `cluster_eval.py`. Set inițial: 8 conversații (coding RO/EN, math, summarization, translation, text-rewrite, brainstorming, una de 24 de ture), 48 de întrebări. **Trebuie extins** cu conversații mai lungi: la 8–14 ture, V0 are deja ~85% din gold în context pe modelul mic.
 
 
-- `scripts/rag_eval/`: generarea conversațiilor, fișierele de întrebări cu citate gold (JSONL), `run.py` care indexează și evaluează, și `report.py` cu tabelele.
+- `research/rag_eval/`: generarea conversațiilor, fișierele de întrebări cu citate gold (JSONL), `run.py` care indexează și evaluează, și `report.py` cu tabelele.
 - Harness-ul folosește direct `src/shared/memory/` și o bază Postgres locală, separată.
 - **Gata când:** V0 rulează cap-coadă pe tot setul și produce tabelul gol pentru V1–V5.
 

@@ -21,7 +21,7 @@ class ChatSessionRepository:
         return await self._session.get(ChatSession, session_id)
 
     async def ensure(self, session_id: uuid.UUID, user_id: str | None = None) -> None:
-        """Create the session if it does not exist yet. The gateway hands out the id, so the first
+        """Create the session if it does not exist yet. The router hands out the id, so the first
         turn of a conversation is also the moment its row is written."""
         stmt = (
             insert(ChatSession)

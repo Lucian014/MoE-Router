@@ -23,8 +23,8 @@ from database.base import Base
 
 
 class Turn(Base):
-    """One prompt + answer. Written by the worker in the same transaction that updates the
-    session, before it replies, so the next prompt always sees it (docs/rag-planv2.md, 2).
+    """One prompt + answer. Written in the same transaction that updates the
+    session, before the answer is returned, so the next prompt always sees it (docs/rag-planv2.md, 2).
 
     `user_content` is the user's original prompt, never the assembled context: the context
     is rebuilt for every request and not stored. `header` is filled in later by the memory

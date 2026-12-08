@@ -1,14 +1,13 @@
 # tests
 
 `pytest` from the repository root (`pythonpath = src`). No cluster needed: the classifiers, the
-engines and the embedding model are faked; token counts are words where a test says so.
+model servers and the embedding model are faked; token counts are words where a test says so.
 
-Two groups need live services and skip without them:
+One group needs a live service and skips without it:
 
 | marker | needs | example |
 |---|---|---|
 | `postgres` | Postgres with pgvector, `POSTGRES_TEST_PORT` | `test_database_memory.py` |
-| `rabbitmq` | RabbitMQ, `RABBITMQ_TEST_PORT` | `test_rabbitmq.py` |
 
 ```bash
 podman run -d --rm --name memory-test-pg -p 55432:5432 -e POSTGRES_USER=test \
@@ -16,4 +15,5 @@ podman run -d --rm --name memory-test-pg -p 55432:5432 -e POSTGRES_USER=test \
 POSTGRES_TEST_PORT=55432 pytest
 ```
 
-One test file per module, named after it (`test_assembly.py` -> `shared/memory/assembly.py`).
+One test file per module, named after it (`test_assembly.py` -> `shared/memory/assembly.py`;
+`test_moe_*.py` -> `moe_router/`).

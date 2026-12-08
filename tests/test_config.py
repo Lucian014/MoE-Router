@@ -3,23 +3,12 @@ import pytest
 from pydantic import ValidationError
 
 from shared import config
-from shared.config import (
-    ClassifierSettings,
-    GatewaySettings,
-    LifecycleSettings,
-    PostgresSettings,
-    RabbitMQSettings,
-    RouterSettings,
-    WorkerSettings,
-)
+from shared.config import ClassifierSettings, LifecycleSettings, PostgresSettings, RouterSettings
 
 ALL_VARS = [
     "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD",
-    "RABBITMQ_HOST", "RABBITMQ_PORT", "RABBITMQ_USER", "RABBITMQ_PASS", "RABBITMQ_PASSWORD",
-    "MIDDLEWARE_QUEUE", "RPC_TIMEOUT_SECONDS", "CATALOG_REFRESH_SECONDS",
     "DOMAIN_CHECKPOINT", "COMPLEXITY_CHECKPOINT", "CLASSIFIER_DEVICE", "COMPLEXITY_THRESHOLD",
-    "OLLAMA_URL", "WORKER_PREFETCH", "WORKER_SYNC_SECONDS",
-    "RABBITMQ_CONNECT_RETRIES", "READY_FILE", "SHUTDOWN_GRACE_SECONDS",
+    "SHORT_PROMPT_MAX_WORDS", "READY_FILE", "SHUTDOWN_GRACE_SECONDS",
     "HF_TOKEN", "CHECKPOINT_DIR", "DOMAIN_REPO", "DOMAIN_REVISION", "COMPLEXITY_REPO", "COMPLEXITY_REVISION",
 ]
 
@@ -30,8 +19,7 @@ def clean_env(monkeypatch, tmp_path):
     for var in ALL_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)
-    for getter in (config.get_postgres_settings, config.get_rabbitmq_settings, config.get_gateway_settings,
-                   config.get_router_settings, config.get_classifier_settings, config.get_worker_settings,
+    for getter in (config.get_postgres_settings, config.get_router_settings, config.get_classifier_settings,
                    config.get_lifecycle_settings, config.get_checkpoint_settings):
         getter.cache_clear()
     yield
@@ -68,41 +56,6 @@ def test_postgres_password_is_hidden_in_repr(monkeypatch):
     assert "hunter2" not in repr(PostgresSettings())
 
 
-# ------------------------------------------------------------------ RabbitMQ
-def test_rabbitmq_password_comes_from_rabbitmq_pass(monkeypatch):
-    # the manifests set RABBITMQ_PASS, not RABBITMQ_PASSWORD
-    monkeypatch.setenv("RABBITMQ_USER", "u")
-    monkeypatch.setenv("RABBITMQ_PASS", "secret")
-    s = RabbitMQSettings()
-    assert s.password.get_secret_value() == "secret"
-    assert (s.host, s.port, s.middleware_queue) == ("rabbitmq", 5672, "router.requests")
-
-
-def test_rabbitmq_password_ignores_rabbitmq_password(monkeypatch):
-    monkeypatch.setenv("RABBITMQ_USER", "u")
-    monkeypatch.setenv("RABBITMQ_PASSWORD", "wrong-name")
-    with pytest.raises(ValidationError):
-        RabbitMQSettings()
-
-
-def test_rabbitmq_middleware_queue_override(monkeypatch):
-    monkeypatch.setenv("RABBITMQ_USER", "u")
-    monkeypatch.setenv("RABBITMQ_PASS", "p")
-    monkeypatch.setenv("MIDDLEWARE_QUEUE", "other.queue")
-    assert RabbitMQSettings().middleware_queue == "other.queue"
-
-
-def test_rabbitmq_connect_retries(monkeypatch):
-    monkeypatch.setenv("RABBITMQ_USER", "u")
-    monkeypatch.setenv("RABBITMQ_PASS", "p")
-    assert RabbitMQSettings().connect_retries == 0          # forever
-    monkeypatch.setenv("RABBITMQ_CONNECT_RETRIES", "3")
-    assert RabbitMQSettings().connect_retries == 3
-    monkeypatch.setenv("RABBITMQ_CONNECT_RETRIES", "-1")
-    with pytest.raises(ValidationError):
-        RabbitMQSettings()
-
-
 # ------------------------------------------------------------------ services
 def test_lifecycle_settings(monkeypatch):
     s = LifecycleSettings()
@@ -112,17 +65,8 @@ def test_lifecycle_settings(monkeypatch):
 
 
 
-def test_gateway_timeout(monkeypatch):
-    assert GatewaySettings().rpc_timeout_seconds == 300
-    monkeypatch.setenv("RPC_TIMEOUT_SECONDS", "2.5")
-    assert GatewaySettings().rpc_timeout_seconds == 2.5
-    monkeypatch.setenv("RPC_TIMEOUT_SECONDS", "0")
-    with pytest.raises(ValidationError):
-        GatewaySettings()
-
-
 def test_router_and_classifier_defaults():
-    assert RouterSettings().catalog_refresh_seconds == 30
+    assert RouterSettings().short_prompt_max_words == 3
     c = ClassifierSettings()
     assert (c.domain_checkpoint, c.complexity_checkpoint, c.device, c.complexity_threshold) == \
         (None, None, "cpu", 0.5)
@@ -142,40 +86,26 @@ def test_classifier_threshold_is_parsed_as_float(monkeypatch):
     assert ClassifierSettings().complexity_threshold == 0.3
 
 
-def test_worker_settings(monkeypatch):
-    s = WorkerSettings()                         # nothing required: the models come from the registry
-    assert (s.ollama_url, s.prefetch, s.sync_seconds) == ("http://localhost:11434", 1, 15)
-    monkeypatch.setenv("WORKER_PREFETCH", "0")
-    with pytest.raises(ValidationError):
-        WorkerSettings()
-
-
-def test_worker_sync_interval_must_be_positive(monkeypatch):
-    monkeypatch.setenv("WORKER_SYNC_SECONDS", "0")
-    with pytest.raises(ValidationError):
-        WorkerSettings()
-
-
 # ------------------------------------------------------------------ sources and caching
 def test_dotenv_file_is_read_and_unknown_keys_are_ignored(tmp_path):
-    (tmp_path / ".env").write_text("RABBITMQ_USER=fromfile\nRABBITMQ_PASS=x\nSOMETHING_ELSE=1\n")
-    assert RabbitMQSettings().user == "fromfile"
+    (tmp_path / ".env").write_text("POSTGRES_USER=fromfile\nPOSTGRES_PASSWORD=x\nSOMETHING_ELSE=1\n")
+    assert PostgresSettings().user == "fromfile"
 
 
 def test_real_env_wins_over_dotenv(monkeypatch, tmp_path):
-    (tmp_path / ".env").write_text("RABBITMQ_USER=fromfile\nRABBITMQ_PASS=x\n")
-    monkeypatch.setenv("RABBITMQ_USER", "fromenv")
-    assert RabbitMQSettings().user == "fromenv"
+    (tmp_path / ".env").write_text("POSTGRES_USER=fromfile\nPOSTGRES_PASSWORD=x\n")
+    monkeypatch.setenv("POSTGRES_USER", "fromenv")
+    assert PostgresSettings().user == "fromenv"
 
 
 def test_getters_are_cached(monkeypatch):
-    monkeypatch.setenv("OLLAMA_URL", "http://a:11434")
-    first = config.get_worker_settings()
-    monkeypatch.setenv("OLLAMA_URL", "http://b:11434")
-    assert config.get_worker_settings() is first
+    monkeypatch.setenv("CLASSIFIER_DEVICE", "cpu")
+    first = config.get_classifier_settings()
+    monkeypatch.setenv("CLASSIFIER_DEVICE", "cuda")
+    assert config.get_classifier_settings() is first
 
 
 def test_services_import_without_any_env():
-    # the router image imports router.router at build time, with no env at all
+    # importing needs no env at all: the settings are validated on first use
     import database  # noqa: F401
-    import router.router  # noqa: F401
+    import moe_router.app  # noqa: F401

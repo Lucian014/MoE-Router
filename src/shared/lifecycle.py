@@ -1,13 +1,14 @@
 """
-shared/lifecycle.py -- start-up retries, readiness and graceful shutdown for the router and worker.
+shared/lifecycle.py -- start-up retries, readiness and graceful shutdown for a process without an HTTP
+server (the indexer, stage 3).
 
     stop = install_stop_signals()                       # SIGTERM / SIGINT set this event
-    await retry(load_catalog, "loading the catalog", stop_event=stop)
-    ...start consuming...
+    await retry(connect, "connecting to Postgres", stop_event=stop)
+    ...start working...
     set_ready(path, True)                               # readinessProbe: test -f <path>
     await stop.wait()
     set_ready(path, False)
-    await mq_client.drain(grace_seconds)                # finish in-flight messages
+    ...finish the work in flight...
 """
 import asyncio
 import signal

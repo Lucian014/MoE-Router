@@ -1,37 +1,32 @@
 # MoE-Router
 
-Routes every chat prompt to a small expert model picked by two classifiers (domain + complexity),
-and gives that model the conversation's memory (recent turns + retrieved fragments) within its
-token budget. Runs on Kubernetes (k3s), one Helm chart.
+An OpenAI-compatible router in front of a set of specialised models. A client sends
+`model: "auto"`; two classifiers (domain + complexity) read the request and a YAML registry gives the
+model for that category and tier. The models run on their own servers (vLLM, TGI, Ollama, ...); the
+router only calls them. Target: OpenShift, one image, per-user API keys and conversation memory.
 
 ```
-client -> gateway -> RabbitMQ -> router -> worker.<model> -> Ollama / vLLM -> reply to the gateway
-                                   |  classify + retrieve        | store the turn
-                                   v                             v
-                                Postgres  <---- memory service <-- memory.ingest {turn_id}
-                           (models, sessions, turns, chunks + pgvector)
+client --/v1/chat/completions--> moe-router --(classify, pick)--> model server (OpenAI API)
+           model: "auto"            |  registry.yaml (ConfigMap, hot reload)
+                                    |  checks every server: GET /models
 ```
+
+The queue-based version this grew from (gateway + RabbitMQ + router + worker, Helm chart, UI) is the
+thesis version: tag `licenta-v1`.
 
 | folder | what it is |
 |---|---|
-| `src/gateway/` | HTTP API (`POST /api/generate`), the only public entry point |
-| `src/router/` | classifiers + model choice + context assembly |
-| `src/worker/` | generic: serves every enabled model (calls its engine, stores the turn) |
-| `src/memory/` | indexes stored turns into chunks (embeddings + BM25 terms) |
-| `src/engine/` | adapters to the inference servers (Ollama, vLLM) |
-| `src/shared/` | settings, RabbitMQ client, lifecycle, the memory library (`shared/memory/`) |
-| `src/database/` | SQLAlchemy tables, repositories, Alembic migrations |
-| `src/catalog/models.yaml` | the model catalog for local seeding (the chart has its own copy in `values.yaml`) |
-| `charts/moe-router/` | the Helm chart: every service, Postgres, RabbitMQ, Ollama, the setup Job |
-| `scripts/` | seeding, model pulls, classifier training, evaluations |
-| `tests/` | pytest; some need a live Postgres / RabbitMQ |
-| `docs/rag-planv2.md` | the design of sessions, memory and RAG |
-| `legacy/` | the earlier routers, kept for reference, not used |
-
-Every runtime variable is defined once, in `src/shared/config.py` (table at the top of the file).
+| `src/moe_router/` | the router: registry, model checks, proxy, HTTP API, CLI; stages and usage in its README |
+| `src/router/` | the classifiers (Laya: domain, complexity) and the conversation routing rules |
+| `src/shared/` | settings of the classifiers / memory, the memory library (`shared/memory/`) |
+| `src/memory/` | indexing stored turns into chunks (conversations, stage 3) |
+| `src/database/` | Postgres + pgvector tables for the conversations, Alembic migrations |
+| `research/` | classifier training, RAG and classifier evaluation; never in an image |
+| `tests/` | pytest; the Postgres ones skip without one |
+| `docs/rag-planv2.md` | the design of the conversation memory |
 
 ```bash
-skaffold run                                   # build the images + deploy the chart (namespace moe-router)
-pytest                                         # tests (Postgres / RabbitMQ ones skip without them)
-ruff check src tests scripts
+cd src && python -m moe_router registry check moe_router/registry.example.yaml --probe
+cd src && python -m moe_router serve --registry moe_router/registry.example.yaml
+pytest && ruff check src tests research
 ```

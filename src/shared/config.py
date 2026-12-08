@@ -1,46 +1,30 @@
 """
-shared/config.py -- the single source of truth for every runtime variable in src/.
+shared/config.py -- the settings of the classifiers, the memory and Postgres (env vars, or a .env
+file in the working directory; real env vars win). The router's own settings (MOE_ROUTER_*) are in
+moe_router/settings.py.
 
-Each service reads its settings from here instead of calling os.getenv() itself:
+    from shared.config import get_retrieval_settings
+    rag = get_retrieval_settings()          # validated on first call, then cached
 
-    from shared.config import get_rabbitmq_settings
-    rabbit = get_rabbitmq_settings()        # validated on first call, then cached
-
-Values come from environment variables (Kubernetes injects them from the manifests /
-Secrets) or, for local runs, from a `.env` file in the working directory (see .env.example).
-Real environment variables win over `.env`.
-
-The getters are lazy on purpose: nothing is validated at import time, so a module can be
-imported without any env (the router image runs `import router.router` at build time), and
-each service only validates the settings it actually uses (the gateway never needs POSTGRES_USER).
+The getters are lazy on purpose: nothing is validated at import time, and a process only validates
+the settings it uses (without memory the router never needs POSTGRES_USER).
 
 Variable                 Used by              Default
 -----------------------  -------------------  ------------------------------------------
-POSTGRES_HOST            router, worker,      postgres
-                         tools
+POSTGRES_HOST            memory               postgres
 POSTGRES_PORT                                 5432
 POSTGRES_DB                                   model_registry
 POSTGRES_USER                                 (required)
 POSTGRES_PASSWORD                             (required)
-RABBITMQ_HOST            gateway, router,     rabbitmq
-RABBITMQ_PORT            worker               5672
-RABBITMQ_USER                                 (required)
-RABBITMQ_PASS                                 (required)
-RABBITMQ_CONNECT_RETRIES                      0 (= retry forever, with backoff up to 30 s)
-MIDDLEWARE_QUEUE         gateway, router      router.requests
-MEMORY_QUEUE             worker, memory       memory.ingest ("" = no indexing; dead letters: <queue>.dlq)
-EMBEDDING_HOST           memory, router       http://localhost:11434 (Ollama serving the embedding model)
+EMBEDDING_HOST           memory               http://localhost:11434 (Ollama serving the embedding model)
 EMBEDDING_MODEL                               bge-m3
 EMBEDDING_KEEP_ALIVE                          30m
-MEMORY_MAX_ATTEMPTS                           3 (tries per turn, then the dead-letter queue)
-RPC_TIMEOUT_SECONDS      gateway              300 (> the worker's engine timeout of 240 s)
-CATALOG_REFRESH_SECONDS  router               30
-SESSION_LEASE_SECONDS                         300 (how long a request may hold its conversation when it has
-                                              no deadline; with one, until the deadline)
-SHORT_PROMPT_MAX_WORDS   router (session      3 (shorter prompts inherit the session's routing)
-DOMAIN_MIN_CONFIDENCE     routing)            0.5 (below: ambiguous domain, inherit)
+MEMORY_MAX_ATTEMPTS                           3 (tries per turn)
+SESSION_LEASE_SECONDS    conversations        300 (how long a request may hold its conversation)
+SHORT_PROMPT_MAX_WORDS   (session routing)    3 (shorter prompts inherit the session's routing)
+DOMAIN_MIN_CONFIDENCE                         0.5 (below: ambiguous domain, inherit)
 DOMAIN_MIN_MARGIN                             0.15 (top two closer than this: ambiguous, inherit)
-RAG_RECENT_TURNS_MAX     router (context)     20 (turns read per request; most turns kept whole)
+RAG_RECENT_TURNS_MAX     memory (context)     20 (turns read per request; most turns kept whole)
 RAG_RECENT_MAX_SHARE                          0.6 (of the budget for whole turns when there are fragments)
 RAG_LAST_TURN_MAX_SHARE                       0.5 (the last turn is cut beyond this share)
 RAG_CONTEXT_MARGIN                            0.1 (of the context window, for tokenizer differences)
@@ -56,25 +40,22 @@ RAG_NEIGHBOR_TURNS                            1 (0 = off; each top chunk brings 
 RAG_NEIGHBOR_FROM_TOP                         3 (how many of the first chunks of the pool do)
 RAG_GATE_SIMILARITY                           0 (= off; no fragments at all when the best chunk's dense similarity is below it)
 RAG_MIN_SIMILARITY                            0.46 (0 = off; each fragment at least this dense similarity, next-turn
-                                              neighbors exempt; for bge-m3, from scripts/rag_eval/threshold_eval.py)
+                                              neighbors exempt; for bge-m3, from research/rag_eval/threshold_eval.py)
 RAG_DENSE_QUERY_MAX_TOKENS                    512 (prompts with no prose: their last N tokens)
 RAG_MAX_CONTEXT_TOKENS                        0 (= off; else a cap on the context, an experiment)
-RAG_BM25_STEMMERS        router, memory       romanian,english (Snowball stemmers, all applied; change = terms recomputed)
+RAG_BM25_STEMMERS        memory               romanian,english (Snowball stemmers, all applied; change = terms recomputed)
 DOMAIN_CHECKPOINT        router (classifier)  <CHECKPOINT_DIR>/laya-domain-v4, router/checkpoints/..., else HF repo
 COMPLEXITY_CHECKPOINT                         <CHECKPOINT_DIR>/laya-complexity-v2, router/checkpoints/..., else HF repo
 CLASSIFIER_DEVICE                             cpu
 COMPLEXITY_THRESHOLD                          0.5
 CLASSIFIER_INPUT                              edges (long prompts: the request + the document's start; raw)
-HF_TOKEN                 router init          (required: the classifier repos are private)
-CHECKPOINT_DIR           (download_           /checkpoints (the router reads the checkpoints from here too)
-DOMAIN_REPO               checkpoints.py)     Lucian04/laya-domain-v4
-DOMAIN_REVISION                               main (pin a commit hash for reproducible pods)
+HF_TOKEN                 download_            (required: the classifier repos are private)
+CHECKPOINT_DIR           checkpoints.py       /checkpoints (the router reads the checkpoints from here too)
+DOMAIN_REPO                                   Lucian04/laya-domain-v4
+DOMAIN_REVISION                               main (pin a commit hash for reproducible images)
 COMPLEXITY_REPO                               Lucian04/laya-complexity-v2
 COMPLEXITY_REVISION                           main
-OLLAMA_URL               worker               http://localhost:11434 (models with no inference_host in the registry)
-WORKER_PREFETCH                               1 (requests per model handled concurrently per pod)
-WORKER_SYNC_SECONDS                           15 (re-read the enabled models and check their engines)
-READY_FILE               router, worker       /tmp/ready (exists while the pod is ready)
+READY_FILE               indexer              /tmp/ready (exists while it is ready)
 SHUTDOWN_GRACE_SECONDS                        25 (on SIGTERM: wait this long for in-flight work)
 """
 from functools import lru_cache
@@ -116,7 +97,7 @@ class PostgresSettings(_Settings):
     password: SecretStr
 
     def _url(self, driver: str) -> "URL":
-        # imported here: gateway and worker images ship without SQLAlchemy
+        # imported here: importing the settings must not need SQLAlchemy
         from sqlalchemy.engine import URL
 
         # URL.create escapes special characters in the password (@, /, :, ...)
@@ -138,36 +119,20 @@ class PostgresSettings(_Settings):
         return self._url("postgresql+psycopg2")
 
 
-class RabbitMQSettings(_Settings):
-    """RabbitMQ connection + the queue the Gateway publishes to and the Router consumes."""
-
-    model_config = SettingsConfigDict(env_prefix="RABBITMQ_")
-
-    host: str = "rabbitmq"
-    port: int = 5672
-    user: str
-    password: SecretStr = Field(validation_alias="RABBITMQ_PASS")
-    middleware_queue: str = Field("router.requests", validation_alias="MIDDLEWARE_QUEUE")
-    # where workers publish stored turns for indexing; "" = no memory service, publish nothing
-    memory_queue: str = Field("memory.ingest", validation_alias="MEMORY_QUEUE")
-    # 0 = retry forever: in Kubernetes the broker may start after the services
-    connect_retries: int = Field(0, ge=0, validation_alias="RABBITMQ_CONNECT_RETRIES")
-
-
 class MemorySettings(_Settings):
-    """The memory service (src/memory/): indexes stored turns into chunks. The router reads the
-    EMBEDDING_* settings too: the query must be embedded with the chunks' model."""
+    """The indexer (src/memory/): stored turns -> chunks. The router reads the EMBEDDING_*
+    settings too: the query must be embedded with the chunks' model."""
 
     embedding_host: str = Field("http://localhost:11434", validation_alias="EMBEDDING_HOST")
     embedding_model: str = Field(DEFAULT_EMBEDDING_MODEL, validation_alias="EMBEDDING_MODEL")
     # keep the embedding model loaded between turns (Ollama keep_alive); it is small
     embedding_keep_alive: str = Field("30m", validation_alias="EMBEDDING_KEEP_ALIVE")
-    # tries per turn before the message goes to the dead-letter queue
+    # tries per turn before it is given up
     max_attempts: int = Field(3, ge=1, validation_alias="MEMORY_MAX_ATTEMPTS")
 
 
 class LifecycleSettings(_Settings):
-    """Readiness and shutdown of the router and worker (they have no HTTP server)."""
+    """Readiness and shutdown of a process without an HTTP server (the indexer)."""
 
     # the readinessProbe is `test -f <ready_file>`
     ready_file: str = Field("/tmp/ready", validation_alias="READY_FILE")
@@ -175,13 +140,8 @@ class LifecycleSettings(_Settings):
     shutdown_grace_seconds: float = Field(25, ge=0, validation_alias="SHUTDOWN_GRACE_SECONDS")
 
 
-class GatewaySettings(_Settings):
-    # how long a request waits for its reply; also its TTL in the queues
-    rpc_timeout_seconds: float = Field(300, gt=0, validation_alias="RPC_TIMEOUT_SECONDS")
-
-
 class RouterSettings(_Settings):
-    catalog_refresh_seconds: int = Field(30, validation_alias="CATALOG_REFRESH_SECONDS")
+    """Conversations: one request at a time, and which domain / complexity a turn is routed on."""
     # one request at a time per conversation: the claim's length when the request has no deadline
     session_lease_seconds: float = Field(300, gt=0, validation_alias="SESSION_LEASE_SECONDS")
     # session routing (router/session_routing.py)
@@ -255,7 +215,7 @@ class ClassifierSettings(_Settings):
 
 class CheckpointSettings(_Settings):
     """Where router/download_checkpoints.py gets the classifiers from and puts them.
-    The repos are private, so the router pod's init container needs an HF token."""
+    The repos are private: building the image needs an HF token."""
 
     hf_token: SecretStr = Field(validation_alias="HF_TOKEN")
     checkpoint_dir: str = Field("/checkpoints", validation_alias="CHECKPOINT_DIR")
@@ -263,15 +223,6 @@ class CheckpointSettings(_Settings):
     domain_revision: str = Field("main", validation_alias="DOMAIN_REVISION")
     complexity_repo: str = Field(f"{HF_NAMESPACE}/{COMPLEXITY_CHECKPOINT_NAME}", validation_alias="COMPLEXITY_REPO")
     complexity_revision: str = Field("main", validation_alias="COMPLEXITY_REVISION")
-
-
-class WorkerSettings(_Settings):
-    """The generic worker: it serves every enabled model of the registry; where each one runs comes
-    from models.inference_host, or this Ollama when that is empty."""
-    ollama_url: str = Field("http://localhost:11434", validation_alias="OLLAMA_URL")
-    # per model: >1 lets an engine that batches (vLLM) work on several requests at once
-    prefetch: int = Field(1, ge=1, validation_alias="WORKER_PREFETCH")
-    sync_seconds: float = Field(15, gt=0, validation_alias="WORKER_SYNC_SECONDS")
 
 
 @lru_cache
@@ -285,18 +236,8 @@ def get_postgres_settings() -> PostgresSettings:
 
 
 @lru_cache
-def get_rabbitmq_settings() -> RabbitMQSettings:
-    return RabbitMQSettings()
-
-
-@lru_cache
 def get_lifecycle_settings() -> LifecycleSettings:
     return LifecycleSettings()
-
-
-@lru_cache
-def get_gateway_settings() -> GatewaySettings:
-    return GatewaySettings()
 
 
 @lru_cache
@@ -317,8 +258,3 @@ def get_memory_settings() -> MemorySettings:
 @lru_cache
 def get_classifier_settings() -> ClassifierSettings:
     return ClassifierSettings()
-
-
-@lru_cache
-def get_worker_settings() -> WorkerSettings:
-    return WorkerSettings()
