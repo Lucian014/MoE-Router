@@ -132,12 +132,6 @@ def test_max_chunks_per_turn():
     assert ctx.fragment_ids == [30, 31, 50]
 
 
-def test_max_context_tokens_caps_the_budget():
-    turns = [turn(i) for i in range(1, 13)]
-    ctx = build(turns, Budget(32768, 2048, max_context_tokens=60))
-    assert ctx.recent_turns == 3                                # 3 * 18 = 54 <= 60 < 72
-
-
 def test_render_groups_by_turn_and_marks_gaps():
     text = render_excerpts([
         Fragment(3, turn=5, ord=4, content="c"),

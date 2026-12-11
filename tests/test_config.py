@@ -8,7 +8,7 @@ from shared.config import ClassifierSettings, LifecycleSettings, PostgresSetting
 ALL_VARS = [
     "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD",
     "DOMAIN_CHECKPOINT", "COMPLEXITY_CHECKPOINT", "CLASSIFIER_DEVICE", "COMPLEXITY_THRESHOLD",
-    "SHORT_PROMPT_MAX_WORDS", "READY_FILE", "SHUTDOWN_GRACE_SECONDS",
+    "SHORT_PROMPT_MAX_WORDS", "READY_FILE",
     "HF_TOKEN", "CHECKPOINT_DIR", "DOMAIN_REPO", "DOMAIN_REVISION", "COMPLEXITY_REPO", "COMPLEXITY_REVISION",
 ]
 
@@ -58,10 +58,9 @@ def test_postgres_password_is_hidden_in_repr(monkeypatch):
 
 # ------------------------------------------------------------------ services
 def test_lifecycle_settings(monkeypatch):
-    s = LifecycleSettings()
-    assert (s.ready_file, s.shutdown_grace_seconds) == ("/tmp/ready", 25)
-    monkeypatch.setenv("SHUTDOWN_GRACE_SECONDS", "80")
-    assert LifecycleSettings().shutdown_grace_seconds == 80
+    assert LifecycleSettings().ready_file == "/tmp/ready"
+    monkeypatch.setenv("READY_FILE", "/run/ready")
+    assert LifecycleSettings().ready_file == "/run/ready"
 
 
 

@@ -12,8 +12,7 @@ CLAIMED, BUSY, MISSING = "claimed", "busy", "missing"
 
 
 class ChatSessionRepository:
-    """Data access for `sessions`. Like every repository here it only flushes; the surrounding
-    get_session() owns the transaction."""
+    """Only flushes; get_session() owns the transaction."""
 
     def __init__(self, session: AsyncSession):
         self._session = session
@@ -22,37 +21,33 @@ class ChatSessionRepository:
         row = ChatSession(user_id=user_id, title=title)
         self._session.add(row)
         await self._session.flush()
-        await self._session.refresh(row)        # created_at, last_activity_at from the server
+        await self._session.refresh(row)        # server-side created_at, last_activity_at
         return row
 
     async def get(self, session_id: uuid.UUID) -> ChatSession | None:
         return await self._session.get(ChatSession, session_id)
 
     async def get_for_user(self, session_id: uuid.UUID, user_id: uuid.UUID) -> ChatSession | None:
-        """The conversation if it is this user's: someone else's id looks the same as a missing one."""
+        """None for someone else's conversation, exactly as for a missing one."""
         stmt = select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user_id)
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def list_for_user(self, user_id: uuid.UUID, limit: int,
                             after: uuid.UUID | None = None) -> list[ChatSession]:
-        """The user's conversations, the most recently active first. `after`: the last one of the
-        previous page (a cursor: (last activity, id) is unique, a timestamp alone isn't)."""
+        """Most recently active first. `after`: the last id of the previous page (a cursor on
+        (last_activity_at, id), unique where a timestamp alone isn't)."""
         order = (ChatSession.last_activity_at, ChatSession.id)
         stmt = (select(ChatSession).where(ChatSession.user_id == user_id)
                 .order_by(*(c.desc() for c in order)).limit(limit))
         if after is not None:
-            # (last_activity_at, id) < (SELECT last_activity_at, id FROM sessions WHERE id = :after)
             cursor = select(*order).where(ChatSession.id == after, ChatSession.user_id == user_id)
             stmt = stmt.where(tuple_(*order) < cursor.scalar_subquery())
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def claim(self, session_id: uuid.UUID, user_id: uuid.UUID, request_id: str, seconds: float) -> str:
-        """Marks the conversation as answering `request_id` for at most `seconds`: CLAIMED, BUSY
-        (another request holds it and its time hasn't run out) or MISSING (no such conversation
-        for this user).
-
-        One UPDATE, so two requests (on two replicas) can't both win: the second waits for the
-        first one's row lock and then no longer matches the WHERE."""
+        """Holds the conversation for `request_id` for at most `seconds`: CLAIMED, BUSY (held by another
+        request, not expired) or MISSING (not this user's). One UPDATE, so two replicas can't both win:
+        the second waits on the row lock, then no longer matches the WHERE."""
         stmt = (
             update(ChatSession)
             .where(ChatSession.id == session_id, ChatSession.user_id == user_id,
@@ -65,7 +60,7 @@ class ChatSessionRepository:
         return BUSY if await self.get_for_user(session_id, user_id) is not None else MISSING
 
     async def release(self, session_id: uuid.UUID, request_id: str) -> None:
-        """Ends `request_id`'s claim. A no-op when it already expired and another request took over."""
+        """A no-op when the claim already expired and another request took over."""
         stmt = (
             update(ChatSession)
             .where(ChatSession.id == session_id, ChatSession.busy_request == request_id)
@@ -80,7 +75,7 @@ class ChatSessionRepository:
         domain_confidence: float | None,
         complexity_score: float | None,
     ) -> None:
-        """Store the effective routing of the turn just answered and mark the session active."""
+        """Also marks the session active."""
         stmt = (
             update(ChatSession)
             .where(ChatSession.id == session_id)
@@ -94,7 +89,7 @@ class ChatSessionRepository:
         await self._session.execute(stmt)
 
     async def touch(self, session_id: uuid.UUID) -> None:
-        """Mark the session active without changing its routing state (a model asked by name)."""
+        """Marks the session active, routing state unchanged (a model asked by name)."""
         await self._session.execute(
             update(ChatSession).where(ChatSession.id == session_id).values(last_activity_at=func.now()))
 
@@ -103,8 +98,7 @@ class ChatSessionRepository:
             update(ChatSession).where(ChatSession.id == session_id, ChatSession.title.is_(None)).values(title=title))
 
     async def delete(self, session_id: uuid.UUID, user_id: uuid.UUID | None = None) -> bool:
-        """Deletes the session with its turns and chunks (ON DELETE CASCADE). With `user_id`: only
-        if it is that user's. True when something was deleted."""
+        """With its turns and chunks (ON DELETE CASCADE); with `user_id`, only that user's. True if deleted."""
         stmt = delete(ChatSession).where(ChatSession.id == session_id)
         if user_id is not None:
             stmt = stmt.where(ChatSession.user_id == user_id)

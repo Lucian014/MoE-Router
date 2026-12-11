@@ -1,8 +1,8 @@
 # Plan RAG pentru contextul comun al sesiunilor
 
-> Designul memoriei din versiunea cu cozi (tag `licenta-v1`: gateway → RabbitMQ → router → worker). Logica de memorie (`shared/memory/`, tabelele) rămâne aceeași în router-ul portabil; ce ține de cozi, worker și chart-ul vechi e doar istoric.
+> Designul memoriei conversațiilor (`/v1/conversations`). A pornit în versiunea cu cozi (tag `licenta-v1`: gateway → RabbitMQ → router → worker), unde sunt și planul de implementare pe pași și evaluarea cap-coadă prin cluster. Logica de memorie (`shared/memory/`, tabelele) e aceeași în router-ul portabil; fluxul de mai jos e cel de acum.
 
-Adaptarea *Contextual Retrieval* (Anthropic, 2024) la MoE-Router: memorie de conversație comună tuturor modelelor, Ollama pe CPU (vLLM pe GPU mai târziu), Postgres + pgvector, indexare asincronă. Mai multe versiuni de RAG, comparate pe același set de date, pentru evaluarea din licență.
+Pornit de la *Contextual Retrieval* (Anthropic, 2024): memorie de conversație comună tuturor modelelor, Postgres + pgvector, indexare asincronă. Mai multe versiuni de RAG, comparate pe același set de date. Contextualizarea cu LLM din articol nu s-a implementat (5).
 
 ---
 
@@ -11,58 +11,60 @@ Adaptarea *Contextual Retrieval* (Anthropic, 2024) la MoE-Router: memorie de con
 - **Unitatea de memorie e tura** (prompt + răspuns). „Documentul” din articol = tura; chunk-urile = bucățile răspunsului și ale conținutului lipit în prompt.
 - **Chunking-ul depinde de structura textului, nu de categorie.** Un singur chunker, cu câte o strategie per tip de segment (proză, cod, log, formule, liste, tabele). Categoria se folosește doar la raportarea rezultatelor.
 - **Starea stă doar în Postgres.** Toate serviciile rămân stateless și se scalează prin replici.
-- **Un scriitor per tabelă.** Worker-ul scrie `turns` și `sessions` sincron, înainte de răspuns. Serviciul `memory` scrie `chunks`, asincron. Routerul doar citește.
+- **Un scriitor per tabelă.** Conversațiile (`moe_router/conversations.py`) scriu `turns` și `sessions` sincron, înainte de finalul răspunsului. Indexer-ul (`moe_router/indexing.py`) scrie `chunks`, asincron.
 - **Clasificatorul vede doar prompt-ul curent.** Dacă rezultatul e ambiguu, sesiunea păstrează domeniul și complexitatea turei anterioare.
 - **Contextul se construiește după alegerea modelului**, în bugetul lui de tokeni. Materialul (ture recente, candidați RAG) se adună înainte, în paralel cu clasificarea.
 - **Numărul de ture recente rezultă din buget, nu e fix.** Se citesc ultimele 20 de ture, iar câte intră întregi depinde de modelul ales. Un model mic primește 2–3 ture și fragmente, unul mare poate primi toate cele 20. RAG-ul acoperă ce nu încape.
 - **Routerul nu ține nimic în memorie între request-uri.** Toate turele stau permanent în `turns`, iar la fiecare request se citesc din Postgres doar cele necesare.
-- **Indexezi o dată, evaluezi toate versiunile.** Toate reprezentările unui chunk stau pe același rând, iar versiunea se alege prin configurare.
-- **Prompt caching doar la contextualizare.** La generare nu se folosește: fragmentele, fereastra glisantă, schimbarea modelului și replicile strică prefixul comun.
+- **Indexezi o dată, evaluezi toate versiunile.** Toate reprezentările unui chunk (vectorul și termenii BM25) stau pe același rând, iar versiunea se alege prin configurare.
+- **Fără prompt caching la generare:** fragmentele, fereastra glisantă, schimbarea modelului și replicile strică prefixul comun.
 - **Fără rezumat al sesiunii și fără Redis.** Pe CPU, rezumatul concurează cu userii. Citirea sesiunii e un query de câteva ms. Ambele se reevaluează după măsurători sau după trecerea pe GPU.
 
 ---
 
 ## 2. Fluxul
 
-**Sincron** (cât userul așteaptă):
+**Sincron** (cât userul așteaptă), `POST /v1/conversations/{id}/messages {content}`:
 
-1. Gateway: `POST /generate {prompt, session_id?}`. Generează `session_id` dacă lipsește și îl întoarce în răspuns.
-2. Router, citirea R1: `sessions` (starea de rutare) + ultimele `RAG_RECENT_TURNS_MAX` (20) ture, întregi. Tura curentă = ultima + 1. Un `session_id` necunoscut înseamnă sesiune goală.
-3. Router, în paralel (`asyncio.gather`):
-   - **rutare de sesiune** (4.1) → domeniu și complexitate efective
-   - **retrieval**, dacă sesiunea are cel puțin 2 ture: query-urile (4.4, 4.5), apoi R2 pe chunk-urile **tuturor turelor anterioare**, apoi dense + BM25 → RRF → deduplicare → `RAG_POOL` candidați (4.6), apoi R3 (conținutul celor din pool, cel mult 30 de rânduri)
-4. Router: `select_model` → `context_window`, `max_output_tokens` → turele recente care încap → filtrarea candidaților → asamblare (4.7).
+1. Conversația e revendicată (`sessions.busy_until`, un singur request odată; altfel 409).
+2. Citirea R1: `sessions` (starea de rutare) + ultimele `RAG_RECENT_TURNS_MAX` (20) ture, întregi. Tura curentă = ultima + 1.
+3. În paralel (`asyncio.gather`):
+   - **rutare de sesiune** (4.1) → domeniu și complexitate efective (doar la modelul `auto`)
+   - **retrieval**, dacă sesiunea are ture: query-urile (4.4, 4.5), apoi R2 pe chunk-urile **tuturor turelor anterioare**, apoi dense + BM25 → RRF → deduplicare → `RAG_POOL` candidați (4.6), apoi R3 (conținutul celor din pool, cel mult 30 de rânduri)
+4. Registry-ul alege modelul → `context_window`, `max_output_tokens` → turele recente care încap → filtrarea candidaților → asamblare (4.7).
 
 R2 include și ultima tură: ea intră oricum întreagă, deci chunk-urile ei sunt scoase la asamblare, dar participă la deduplicare, iar o versiune veche a unui cod rescris în ultima tură cade din pool. R3 se face pe tot pool-ul, înainte de alegerea modelului, ca să ruleze în paralel cu clasificarea; costul e un query pe cel mult 30 de rânduri.
-5. Router → worker: `{messages, session_id, turn, routing, retrieved_chunk_ids}`.
-6. Worker: `engine.chat(messages)` → răspuns.
-7. Worker, scrierea W1, într-o tranzacție: `INSERT sessions ON CONFLICT DO NOTHING`, `INSERT turns`, `UPDATE sessions` (starea de rutare efectivă).
-8. Worker: răspunde gateway-ului, apoi publică `{turn_id}` pe `memory.ingest`.
+5. Routerul trimite contextul la serverul modelului (`/chat/completions`, JSON sau stream). Dacă modelul nu răspunde, contextul se reface pentru `default_model`.
+6. Scrierea W1, într-o tranzacție: `INSERT turns`, `UPDATE sessions` (starea de rutare efectivă), un rând în `index_jobs`, eliberarea conversației. Se face **înainte** de finalul răspunsului (la stream, `data: [DONE]` e reținut până atunci), deci mesajul următor vede tura.
 
-**Asincron** (serviciul `memory`):
+**Asincron** (indexer-ul, în `moe-router serve` sau ca proces separat, `moe-router index`):
 
-9. Citește tura, extrage header-ul, face chunking, embedding batch (bge-m3) și termeni BM25.
-10. Scrierea W2: `INSERT chunks ON CONFLICT DO NOTHING`, apoi ack. Tura devine regăsibilă prin RAG.
+7. Ia un job din `index_jobs` (`FOR UPDATE SKIP LOCKED`), citește tura, extrage header-ul, face chunking, embedding batch (bge-m3) și termeni BM25.
+8. Scrierea W2: header-ul + `INSERT chunks`, într-o tranzacție, apoi jobul se șterge. Tura devine regăsibilă prin RAG.
 
 O tură care încape în bugetul modelului ales intră integral în prompt. Altfel intră doar prin chunk-urile ei relevante. Aceeași tură poate fi întreagă pe un model mare și doar fragmente pe unul mic.
 
-**Accesări ale DB per request:** R1 (sesiunea + ultimele 20 de ture), R2 (distanța și termenii chunk-urilor eligibile, fără vectori și fără conținut), R3 (conținutul fragmentelor alese), W1 (tura), plus W2 asincron.
+**Accesări ale DB per request:** revendicarea, R1 (sesiunea + ultimele 20 de ture), R2 (distanța și termenii chunk-urilor eligibile, fără vectori și fără conținut), R3 (conținutul fragmentelor alese), W1 (tura + jobul), plus W2 asincron.
 
-**Robustețea `memory`:** ack după commit, idempotență prin `UNIQUE (session_id, turn, ord)`, DLQ pentru mesajele care eșuează repetat. Dacă publicarea din pasul 8 se pierde, tura există oricum în `turns`, iar un job de reindexare tratează turele fără chunk-uri.
+**Robustețea indexării:** jobul și tura se scriu în aceeași tranzacție, deci nu se pierde nimic. Un job luat de un indexer mort revine după `MOE_ROUTER_INDEX_LEASE_SECONDS`; o tură care eșuează de `MEMORY_MAX_ATTEMPTS` ori rămâne în coadă cu eroarea, până la `moe-router index --reindex`. Indexarea e idempotentă: o tură indexată deja cu aceleași reguli și același model de embedding se sare.
 
 ---
 
 ## 3. Schema
+
+Simplificată; schema exactă (plus `users`, `api_keys`, `index_jobs`) e în `src/database/migrations/versions/0001_initial.py`.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;   -- imaginea pgvector/pgvector:pg16
 
 CREATE TABLE sessions (
     id                uuid PRIMARY KEY,
-    user_id           text,
+    user_id           uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title             text,
     domain            text,          -- starea de rutare efectivă
     domain_confidence real,
     complexity_score  real,
+    busy_request      text,  busy_until timestamptz,   -- un singur request odată (2, pasul 1)
     created_at        timestamptz NOT NULL DEFAULT now(),
     last_activity_at  timestamptz NOT NULL DEFAULT now()
 );
@@ -73,13 +75,15 @@ CREATE TABLE turns (
     turn                 int  NOT NULL,
     user_content         text NOT NULL,
     assistant_content    text NOT NULL,
-    header               text,          -- completat de memory
+    header               text,          -- completat de indexer
     header_from_answer   boolean NOT NULL DEFAULT false,   -- titlul „Topic” în loc de „Question” (4.2)
     model_id             text,
     predicted_domain     text,  predicted_complexity real,
     effective_domain     text,  effective_complexity real,
     inherited            boolean NOT NULL DEFAULT false,
-    retrieved_chunk_ids  bigint[],      -- log de diagnostic
+    rag_variant          text,  recent_turns int,            -- diagnostic: cum s-a asamblat contextul
+    retrieved_chunk_ids  bigint[],
+    prompt_tokens        int,   completion_tokens int,
     created_at           timestamptz NOT NULL DEFAULT now(),
     UNIQUE (session_id, turn)
 );
@@ -96,42 +100,35 @@ CREATE TABLE chunks (
     content          text   NOT NULL,
     content_hash     text   NOT NULL,       -- sha256 pe conținutul normalizat (4.6)
     tokens           int    NOT NULL,
-    terms            text[] NOT NULL,       -- V1/V2: BM25 pe header + content
-    embedding        vector(1024) NOT NULL, -- V1/V2: "Întrebare: {header} | {content}"
-    context          text,                  -- V3+: NULL până la contextualizare
-    terms_ctx        text[],
-    embedding_ctx    vector(1024),          -- V3+: "{context}\n{content}"
+    terms            text[] NOT NULL,       -- BM25 pe header + content
+    embedding        vector(1024) NOT NULL, -- "Question: {header}\n{content}"
     embedding_model  text NOT NULL,
-    context_model    text,
     chunker_version  text NOT NULL,
     created_at       timestamptz NOT NULL DEFAULT now(),
     UNIQUE (session_id, turn, ord)
 );
-CREATE INDEX chunks_session_turn ON chunks (session_id, turn);
-
-ALTER TABLE models ADD COLUMN context_window    int NOT NULL DEFAULT 4096;
-ALTER TABLE models ADD COLUMN max_output_tokens int NOT NULL DEFAULT 512;
 ```
 
 Fără HNSW: căutarea e mereu pe o singură sesiune, câteva sute de rânduri, deci comparația exactă e rapidă și deterministă.
 
-`context_window` = valoarea **efectivă** de rulare (`num_ctx` la Ollama, `--max-model-len` la vLLM), nu maximul modelului. Include intrarea și ieșirea. Se trimite la fiecare request.
+`context_window` (registry-ul, altfel `max_model_len` raportat de vLLM) = valoarea **efectivă** de rulare (`--max-model-len` la vLLM, `num_ctx` la Ollama), nu maximul modelului. Include intrarea și ieșirea.
 
-**Configurare** (`RetrievalSettings` în `src/shared/config.py`):
+**Configurare** (`RetrievalSettings` în `src/shared/config.py`: fiecare câmp are variabila de mediu în `validation_alias` și valoarea implicită):
 
 ```
-RAG_DENSE / RAG_BM25 / RAG_CONTEXTUAL / RAG_RERANK = true|false
-RAG_CANDIDATES=50             # per metodă, înainte de fuziune sau reranking
+RAG_VARIANT=V0|V1|V2          # presetul (5)
+RAG_CANDIDATES=50             # per metodă, înainte de fuziune
 RAG_POOL=30                   # candidați păstrați după fuziune, înainte de filtrarea după model
 RAG_TOP_K=10                  # fragmente maxime după filtrare
 RAG_RECENT_TURNS_MAX=20       # câte ture citește R1; plafonul turelor întregi
 RAG_RECENT_MAX_SHARE=0.6      # cât din buget pot ocupa turele recente; restul e pentru fragmente
 RAG_LAST_TURN_MAX_SHARE=0.5   # cât poate ocupa ultima tură înainte de trunchiere
-RAG_MAX_CONTEXT_TOKENS=0      # experiment: plafon de context indiferent de model (0 = dezactivat)
 RAG_MAX_CHUNKS_PER_TURN=0     # 0 = fără limită
 RAG_DEDUP=off|hash|near       # deduplicarea candidaților (4.6)
 RAG_DEDUP_JACCARD=0.8         # pragul pentru aproape-duplicate
 RAG_DENSE_QUERY_MAX_TOKENS=512  # query-ul dense pe prompt-uri fără proză (4.4)
+RAG_NEIGHBOR_TURNS=1          # multi-hop: primele chunk-uri aduc începutul răspunsului din tura următoare
+RAG_MIN_SIMILARITY=0.46       # pragul per fragment (bge-m3); RAG_GATE_SIMILARITY: pragul pe toată sesiunea
 ```
 
 ---
@@ -149,7 +146,7 @@ Pragurile stau în `RouterSettings`. Valorile prezise, cele efective și `inheri
 
 Motivul: clasificatoarele au fost antrenate pe prompt-uri individuale, iar pe „continua” clasificatorul de domeniu a dat `summarization` cu 0.91. Regula 1 acoperă cazurile în care clasificatorul e greșit cu încredere mare, regula 3 pe cele în care distribuția e plată.
 
-**Prompt-urile lungi** (`router/classifier_input.py`, `CLASSIFIER_INPUT`): un clasificator Laya citește `max_len` = 512 tokeni, din care până la 256 sunt întrebarea și opțiunile, deci din prompt ~248. Laya păstrează **începutul** unui prompt mai lung, fără avertisment: la „<articol> … Rezumă textul de mai sus” clasificatorul vede doar articolul. Cu `edges` (implicit), un prompt care încape rămâne neschimbat, iar unul mai lung devine primul și/sau ultimul paragraf scurt (≤ 60 de tokeni, adică cererea, de obicei) + începutul restului. Fără paragraf scurt la capete: începutul + „[…]” + finalul. Regula folosește doar forma (linii goale, lungimea paragrafelor), deci nu depinde de limbă. Pe tură se salvează `classifier_input`: `full`, `edges` sau `cut` (`CLASSIFIER_INPUT=raw`).
+**Prompt-urile lungi** (`router/classifier_input.py`, `CLASSIFIER_INPUT`): un clasificator Laya citește `max_len` = 512 tokeni, din care până la 256 sunt întrebarea și opțiunile, deci din prompt ~248. Laya păstrează **începutul** unui prompt mai lung, fără avertisment: la „<articol> … Rezumă textul de mai sus” clasificatorul vede doar articolul. Cu `edges` (implicit), un prompt care încape rămâne neschimbat, iar unul mai lung devine primul și/sau ultimul paragraf scurt (≤ 60 de tokeni, adică cererea, de obicei) + începutul restului. Fără paragraf scurt la capete: începutul + „[…]” + finalul. Regula folosește doar forma (linii goale, lungimea paragrafelor), deci nu depinde de limbă. `POST /v1/route` arată ce a primit clasificatorul (`classifier_input`): `full`, `edges` sau `cut` (`CLASSIFIER_INPUT=raw`).
 
 Măsurat cu `research/classifier_eval/long_prompts.py` (13 cereri, documente text / cod / log de 200–2000 de tokeni, cererea la început sau la final): 81% → 97% domeniu corect; pe documente text cu cererea la final 42% → 94%; fără pierderi cu cererea la început; latența scade (~670 față de ~950 ms). `predict_long` din Laya (ferestre suprapuse) a dat 69%: fereastra cea mai sigură e una de document, nu cea cu cererea.
 
@@ -224,7 +221,7 @@ Un tip nou (de ex. diagrame Mermaid) înseamnă un splitter nou, fără modific�
 
 ### 4.4 Embedding-uri
 
-bge-m3 (1024 dimensiuni, multilingv), prin Ollama `/api/embed`, cu un apel batch per tură.
+bge-m3 (1024 dimensiuni, multilingv), prin orice endpoint OpenAI-compatibil `/embeddings` (vLLM, TEI, Ollama `/v1`; `EMBEDDING_URL`), cu un apel batch per tură. Harness-ul de evaluare folosește `/api/embed` din Ollama (`research/rag_eval/ollama_embedding.py`).
 
 **Query-ul dense** (`build_dense_query`):
 
@@ -233,7 +230,7 @@ bge-m3 (1024 dimensiuni, multilingv), prin Ollama `/api/embed`, cu un apel batch
 
 Trunchierea se face în cod, cu `count_tokens`, înainte de apel. Ollama trunchiază automat textele prea lungi, dar de la final, adică exact excepția. Comportamentul parametrului `truncate` se verifică pe versiunea folosită.
 
-Risc pe CPU: bge-m3 (~1.2 GB) stă pe același Ollama ca modelele de generare și e apelat la fiecare request. Se setează `keep_alive` și `OLLAMA_MAX_LOADED_MODELS` astfel încât să nu scoată modele de generare din memorie, iar latența se măsoară. Alternativa e o instanță Ollama separată.
+Embedding-ul query-ului e apelat la fiecare mesaj. Dacă bge-m3 (~1.2 GB) stă pe același Ollama ca modelele de generare (local, pe CPU), se setează `keep_alive` și `OLLAMA_MAX_LOADED_MODELS` astfel încât să nu scoată modele de generare din memorie.
 
 ### 4.5 BM25
 
@@ -243,7 +240,7 @@ Analizorul (comun pentru indexare și căutare): litere mici, diacritice normali
 
 `ts_rank` din Postgres nu e BM25 și nu se folosește.
 
-### 4.6 Fuziune și reranking
+### 4.6 Fuziune și deduplicare
 
 R2 e un singur query pe chunk-urile sesiunii, fără ultima tură: întoarce `id, turn, ord, tokens, terms, content_hash` și distanța `embedding <=> :q`, fără vectori și fără conținut. Clasamentul dense și BM25 se fac în Python pe același rezultat.
 
@@ -255,13 +252,10 @@ RRF: `scor = Σ 1 / (60 + rang)` peste top `RAG_CANDIDATES` din fiecare metodă,
 - `near`: `hash`, plus eliminarea unui candidat a cărui similaritate Jaccard pe `terms` față de un candidat **mai nou**, deja păstrat, depășește `RAG_DEDUP_JACCARD`. Termenii sunt deja în memorie pentru BM25, iar vectorii nu ies din DB. E o variantă simplă de MMR (*Maximal Marginal Relevance*).
 - La scor RRF egal câștigă tura mai nouă.
 
-Reranking (doar V5): un cross-encoder multilingv (familia `bge-reranker`), pe 50 → top-k. Adaugă latență la fiecare request, iar costul se măsoară explicit.
-
 ### 4.7 Asamblarea în buget
 
 ```
 disponibil = context_window − max_output_tokens − system − prompt curent − 10%
-disponibil = min(disponibil, RAG_MAX_CONTEXT_TOKENS)      # doar dacă experimentul e activ
 ```
 
 `build_messages` e o funcție pură, cu pașii:
@@ -279,7 +273,7 @@ Consecințe:
 - **Model mare, sesiune lungă:** ultimele 20 de ture întregi, plus fragmente din turele mai vechi.
 - **Model mic:** câteva ture întregi, plus fragmente din tot restul sesiunii.
 
-Dacă prompt-ul curent singur depășește bugetul: eroare (`PromptTooLongError`, „routing failed”). Escaladarea la un model cu fereastră mai mare e o extensie posibilă (8).
+Dacă prompt-ul curent singur depășește bugetul: se încearcă `default_model`, apoi eroare 400 (`context_length_exceeded`). Escaladarea la un model cu fereastră mai mare din același domeniu e o extensie posibilă (8).
 
 Ordinea mesajelor, cronologică:
 
@@ -295,36 +289,23 @@ user        prompt-ul curent
 
 Pe tură se salvează numărul de ture întregi, id-urile fragmentelor și top-k-ul efectiv. Pe modelele mici, top-k-ul efectiv e mai mic decât `RAG_TOP_K`.
 
-### 4.8 Contextualizarea (V3–V5)
-
-Prompt-ul Anthropic adaptat: `<document>` (tura întreagă) **primul**, `<chunk>` la final, și instrucțiunea „1–2 propoziții, în limba conversației, doar contextul”. Model local mic (`qwen2.5:3b` / `gemma3:4b`).
-
-Pe CPU rulează **doar offline, în harness**. În cluster ar concura cu userii, deci V3–V5 nu se integrează pe infrastructura actuală.
-
-**Prompt caching:** prefixul (documentul) e identic pentru toate chunk-urile turei, pe același model, în apeluri consecutive. Experimentul compară trei variante: document primul cu cache, document primul fără cache (prefix unic per apel), chunk primul. Se măsoară `prompt_eval_count`, `prompt_eval_duration` și timpul per tură.
-
 ---
 
 ## 5. Versiuni
 
-| | Dense | BM25 | Contextual | Rerank |
-|---|---|---|---|---|
-| V0: doar ture recente | | | | |
-| V1: RAG simplu | ✓ | | | |
-| V2: hibrid | ✓ | ✓ | | |
-| V3: contextual dense | ✓ | | ✓ | |
-| V4: contextual hibrid | ✓ | ✓ | ✓ | |
-| V5: complet (opțional) | ✓ | ✓ | ✓ | ✓ |
+| | Dense | BM25 |
+|---|---|---|
+| V0: doar ture recente | | |
+| V1: RAG simplu | ✓ | |
+| V2: hibrid | ✓ | ✓ |
 
-Versiunile sunt **preseturi cu nume** peste `RetrievalSettings`, definite într-un singur loc (`src/shared/memory/presets.py`). Același cod rulează toate versiunile, doar cu altă configurare.
+Versiunile sunt **preseturi cu nume** peste `RetrievalSettings`, definite într-un singur loc (`src/shared/memory/presets.py`). Același cod rulează toate versiunile, doar cu altă configurare. Implicit: V2, top-k 10, cu vecinii din tura următoare și pragul de similaritate 0.46 (măsurate cu `research/rag_eval/`).
 
-Axe transversale: top-k ∈ {5, 10, 20}, prompt caching on/off (V3–V5, cost de indexare).
+**Abandonate:** V3–V5 din plan (un context de 1–2 propoziții generat de un LLM mic pentru fiecare chunk, plus un reranker cross-encoder). Contextualizarea ar fi rulat doar offline și ar fi costat un apel LLM per chunk; header-ul turei (4.2) ține loc de context, iar regulile deterministe (vecinii, pragul) au acoperit multi-hop-ul.
+
+Axe transversale: top-k ∈ {5, 10, 20}.
 
 Ablații: fără header (V1a) vs header extras vs trunchiere naivă; query dense pe prompt întreg vs întrebarea extrasă; pe prompt-urile fără proză, `RAG_DENSE_QUERY_MAX_TOKENS` 256 / 512 / 1024 vs fără dense (doar BM25); `RAG_MAX_CHUNKS_PER_TURN` 0 vs 2; `RAG_RECENT_MAX_SHARE` 0.4 / 0.6 / 0.8; număr de ture recente fix (4) vs rezultat din buget; `RAG_DEDUP` off / hash / near; header ca titlu de grup on/off; moștenirea în rutare on/off.
-
-Experiment pe modelul mare: `RAG_MAX_CONTEXT_TOKENS` ∈ {4000, 8000, 16000, dezactivat}. Compară calitatea, latența până la primul token și tokenii procesați. Ipoteza: un context limitat + RAG dă răspunsuri comparabile cu tot contextul, cu cost mult mai mic.
-
-Ipoteza de verificat: pe CPU, V2 are cel mai bun raport calitate/cost, iar contextualizarea aduce puțin peste header.
 
 ---
 
@@ -340,117 +321,34 @@ Ipoteza de verificat: pe CPU, V2 are cel mai bun raport calitate/cost, iar conte
 - cap-coadă: LLM-judecător 1–5 (verificat manual pe un eșantion), tokeni de context, ture întregi vs fragmente, top-k efectiv
 - formatare: procentul de răspunsuri cu fence-uri corecte, per model
 - **toate metricile de căutare și cap-coadă se raportează și per categorie** (`effective_domain`) și per tip de chunk găsit (`kind`), ca să se vadă unde RAG-ul funcționează slab
-- latență pe etape: R1, embedding, dense, BM25, fuziune, reranking, generare
-- indexare: timp per tură, apeluri LLM per tură
+- latență pe etape: R1, embedding, dense, BM25, fuziune, generare
+- indexare: timp per tură
 - rutare: acuratețe pe conversații de mai multe ture, cu și fără moștenire
 
-**Harness offline** (principalul mod de evaluare, `research/rag_eval/run.py`): apelează direct funcțiile din `src/shared/memory/`, fără RabbitMQ, Postgres sau cluster. Doar R2 diferă: distanța cosinus se calculează în Python, cu aceeași formulă ca pgvector (query-ul SQL e acoperit de testele pe Postgres). Embedding-urile se cache-uiesc pe disc, deci o rulare nouă embed-uiește doar ce e nou. Indexează o dată toate reprezentările și rulează preset × top-k × ablație × model (mic / mare, prin `context_window`). Rezultatele includ lungimea sesiunii și tipul întrebării. Setul de date e în YAML (`research/rag_eval/data/sessions/`), câte un fișier per conversație, ca textele lungi și codul să rămână lizibile la verificarea manuală.
+**Harness offline** (principalul mod de evaluare, `research/rag_eval/run.py`): apelează direct funcțiile din `src/shared/memory/`, fără Postgres și fără router. Doar R2 diferă: distanța cosinus se calculează în Python, cu aceeași formulă ca pgvector (query-ul SQL e acoperit de testele pe Postgres). Embedding-urile se cache-uiesc pe disc, deci o rulare nouă embed-uiește doar ce e nou. Indexează o dată toate reprezentările și rulează preset × top-k × ablație × model (mic / mare, prin `context_window`). Rezultatele includ lungimea sesiunii și tipul întrebării. Setul de date e în YAML (`research/rag_eval/data/sessions/`), câte un fișier per conversație, ca textele lungi și codul să rămână lizibile la verificarea manuală.
 
-**Cap-coadă în cluster**, pentru 2–3 preseturi finale (`research/rag_eval/cluster_eval.py`): `/generate` acceptă un câmp `variant` (numele presetului), luat în considerare doar dacă `ALLOW_VARIANT_OVERRIDE=true`, setat în mediul de test. Conversațiile **nu** se rejoacă prin modele, pentru că răspunsurile s-ar schimba și citatele gold n-ar mai exista. Fiecare conversație se scrie în Postgres așa cum e, se indexează cu codul serviciului `memory`, apoi, pentru fiecare întrebare × variantă, sesiunea se clonează în SQL (ture + chunk-uri, fără embedding din nou) și întrebarea merge prin gateway. Varianta efectivă se salvează pe tură (`rag_variant`), iar prezența gold-ului rezultă din `recent_turns` și `retrieved_chunk_ids`. Routere separate, fiecare cu coada lui, sunt necesare doar pentru diferențe care nu se pot schimba per request (alt checkpoint de clasificator). Două routere diferite nu se pun niciodată pe aceeași coadă.
+**Cap-coadă** (răspunsurile modelelor judecate de un LLM, o rulare prin clusterul cu cozi): `answer_eval.py`, `cluster_eval.py` la tag-ul `licenta-v1`.
 
 ---
 
-## 7. Plan de implementare
+## 7. Unde e fiecare parte
 
-Fiecare pas se termină cu teste și un criteriu clar de „gata”. Pașii 1–4 dau context comun funcțional în cluster (V0), înainte de orice RAG.
+Planul de implementare pe pași (gateway, worker, serviciul `memory` pe RabbitMQ) e la tag-ul `licenta-v1`. În router-ul portabil:
 
-### Pasul 1: Migrarea și catalogul
-
-- **Postgres:** imaginea devine `pgvector/pgvector:pg16` în `charts/moe-router/values.yaml` (`postgres.image`). Verifici că datele existente rămân după upgrade (aceeași versiune majoră).
-- **Migrare Alembic** în `src/database/migrations/versions/`: extensia `vector`, `sessions`, `turns`, `chunks`, cele două coloane noi pe `models`. Fără autogenerate pentru `vector(1024)`: tipul se scrie manual cu `pgvector.sqlalchemy.Vector`.
-- **Modele ORM** în `src/database/models/`: `session/`, `turn/`, `chunk/`, câte un `schema.py` și un `repository.py`, după modelul `model_registry/`.
-- **Catalog:** `context_window` și `max_output_tokens` în `src/catalog/models.yaml`, citite de `scripts/seed_models.py`. Valoarea = `num_ctx` pe care o setezi efectiv.
-- **Gata când:** `dbctl.sh upgrade head`, `downgrade -1` și din nou `upgrade head` trec, iar `skaffold run` aplică migrarea prin Job-ul de setup.
-
-### Pasul 2: `chat()` cu mesaje în motoare
-
-- `src/engine/base.py`: `generate(model, prompt)` devine `chat(model, messages, max_tokens, num_ctx) -> ChatResult`, cu `text`, `prompt_tokens`, `completion_tokens`.
-- `ollama_engine.py`: `/api/chat` cu `options.num_ctx` și `options.num_predict`. `prompt_tokens` vine din `prompt_eval_count`.
-- `vllm_engine.py`: `/v1/chat/completions`. `num_ctx` se ignoră, pentru că e fixat de `--max-model-len`.
-- `src/worker/worker.py`: consumă `messages` și actualizează `_CONSUMED_FIELDS`. Ca tranziție, acceptă temporar și `prompt` simplu.
-- **Gata când:** testele unitare cu `httpx` mock-uit trec pe ambele motoare, iar un request prin cluster răspunde în limba prompt-ului, datorită system prompt-ului.
-
-### Pasul 3: Sesiuni și scrierea sincronă a turei
-
-- **Gateway** (`src/gateway/main.py`): `/generate` primește `session_id` opțional, generează un uuid dacă lipsește și îl întoarce. Gateway-ul rămâne fără DB.
-- **Worker:** după `chat()`, face W1 într-o tranzacție (`sessions` upsert, `turns` insert, `sessions` update cu starea de rutare), apoi răspunde. O eroare la W1 se loghează, iar răspunsul ajunge totuși la user.
-- **Worker:** publică `{turn_id}` pe `memory.ingest` după răspuns. Coada se declară în `src/shared/rabbitmq.py`.
-- **Gata când:** două request-uri consecutive cu același `session_id` produc turele 1 și 2. Testul de integrare rulează pe Postgres din `kind` / CI.
-
-### Pasul 4: Router, cu rutare de sesiune și V0
-
-- `src/shared/memory/tokens.py`: `count_tokens` (tokenizer-ul de referință, încărcat o dată).
-- `src/shared/memory/assembly.py`: `build_messages(system, loaded_turns, candidates, prompt, budget, settings)` după 4.7, cu turele recente alese după buget și pașii de filtrare. Funcție pură: R3 se face în afara ei, printr-un callback care primește id-urile și întoarce conținutul. La V0, `candidates` e gol.
-- `src/shared/memory/presets.py`: preseturile V0–V5.
-- `src/router/session_routing.py`: regulile din 4.1, ca funcție pură peste `(prompt, predicții, stare sesiune)`.
-- `src/router/router.py`: R1 (ultimele 20 de ture), rutarea de sesiune, `select_model`, `build_messages`. System prompt-ul conține instrucțiunile de limbă și de formatare a codului. Payload-ul spre worker conține `messages`, `turn` și `routing`.
-- **Teste:** `build_messages` pe model mic și mare, cu aceeași sesiune: câte ture intră întregi, ultima tură trunchiată, sesiune care încape toată (fără fragmente), sesiune mai lungă de 20 de ture, spațiu rămas umplut cu ture mai vechi, prompt peste buget. `session_routing` pe „continua”, distribuție plată, schimbare clară de subiect, prima tură.
-- **Gata când:** în cluster, „scrie o funcție de sortare în Python” urmat de „continua” rămâne pe modelul de coding, cu `inherited=true`, iar al doilea răspuns ține cont de primul.
-
-### Pasul 5: Modulul de indexare (`src/shared/memory/`)
-
-- `segment.py`: `Segment` și `segment(text)`, cu recunoașterea tipurilor din 4.3 (fence-uri, cod și log fără fence, LaTeX, tabele, liste, proză).
-- `splitters.py`: protocolul `Splitter` și implementările `ProseSplitter`, `CodeSplitter`, `LogSplitter`, `ListSplitter`, `AtomicSplitter`, într-un dicționar `kind → splitter`.
-- `chunking.py`: `chunk(text, source)`: segmentare, tăiere doar peste `MAX_TOKENS`, normalizare. `CHUNKER_VERSION` și constantele într-un singur loc. Calculează `content_hash` pe fiecare chunk. Proza userului trece prin chunking doar peste 150 de tokeni.
-- `header.py`: `extract_question` (4.2) și `build_dense_query` (4.4), pe aceeași segmentare.
-- `analyzer.py`: analizorul BM25.
-- `embedding.py`: o interfață `EmbeddingClient`, după modelul `InferenceEngine`, cu implementarea Ollama (batch).
-- **Teste:** reconstrucția textului pe răspunsuri reale, inclusiv cu fence neînchis, fence `~~~`, cod lipit fără fence în prompt, cod fără fence în răspuns și Python cu `SyntaxError`. Un bloc de cod sub `MAX_TOKENS` rămâne întreg. Fiecare splitter separat: o listă lungă se taie doar între elemente, un bloc `$$` și un tabel nu se taie, un log lung își păstrează finalul. Un răspuns mixt (proză + cod + formulă) primește tipul corect pe fiecare chunk. Un articol lipit de user (proză > 150 de tokeni) produce chunk-uri `source = 'prompt'`. Extragerea header-ului pe cele trei tipuri de ture și pe proza de peste 150 de tokeni. `build_dense_query` pe un traceback scurt (intră întreg), pe unul lung (rămân ultimii 512 tokeni, iar excepția e inclusă) și pe un prompt cu întrebare + traceback (intră doar întrebarea). Analizorul pe diacritice și identificatori.
-- **Gata când:** testele trec, iar chunk-urile unor răspunsuri reale salvate arată rezonabil la inspecție manuală.
-
-### Pasul 6: Serviciul `memory`
-
-- `src/memory/` (`service.py`, `Dockerfile`): consumer pe `memory.ingest` cu `prefetch=1`. Citește tura, rulează modulul din pasul 5, face W2, apoi ack.
-- DLQ: `x-dead-letter-exchange` pe coadă și un număr maxim de reîncercări.
-- Comandă de reindexare: turele fără chunk-uri, sau cu alt `chunker_version` sau `embedding_model`.
-- **Helm:** `charts/moe-router/templates/memory/deployment.yaml`, iar bge-m3 intră în lista de modele descărcate de Job-ul de setup. Setezi `keep_alive` și `OLLAMA_MAX_LOADED_MODELS` (4.4).
-- **Skaffold:** un artefact nou pentru imaginea `memory`. CI: imaginea în matricea `images`.
-- **Gata când:** după o conversație de 6 ture, `chunks` conține rânduri pentru toate turele, iar reprocesarea aceluiași mesaj nu dublează nimic.
-
-### Pasul 7: Setul de date și harness-ul ✅
-
-Implementat: `dataset.py` (încărcare + verificare: fiecare citat există și cade într-un chunk), `harness.py`, `run.py`, `report.py`, `generate.py` (răspunsurile unei conversații noi scrise de un model mare, întrebările de mână), `cluster_eval.py`. Set inițial: 8 conversații (coding RO/EN, math, summarization, translation, text-rewrite, brainstorming, una de 24 de ture), 48 de întrebări. **Trebuie extins** cu conversații mai lungi: la 8–14 ture, V0 are deja ~85% din gold în context pe modelul mic.
-
-
-- `research/rag_eval/`: generarea conversațiilor, fișierele de întrebări cu citate gold (JSONL), `run.py` care indexează și evaluează, și `report.py` cu tabelele.
-- Harness-ul folosește direct `src/shared/memory/` și o bază Postgres locală, separată.
-- **Gata când:** V0 rulează cap-coadă pe tot setul și produce tabelul gol pentru V1–V5.
-
-### Pasul 8: V1 și V2 ✅
-
-Implementat: `presets.py`, `retrieval.py` (BM25, RRF, deduplicare `off|hash|near`), parametrii `top_k` / `max_per_turn` / `max_context_tokens` în `build_messages`, `ChunkRepository.get_fragments` (R3 cu header-ul turei).
-
-
-- `src/shared/memory/retrieval.py`: R2 (un query pe chunk-urile sesiunii, fără ultima tură, cu distanța `embedding <=> :q`), clasamentul dense și BM25 în Python, RRF, deduplicarea (4.6), top `RAG_POOL`. Coloanele se aleg după preset.
-- **Teste:** deduplicarea pe același cod relipit (hash), pe codul rescris cu o modificare (near) și pe chunk-uri diferite cu termeni comuni, care trebuie să rămână amândouă. Filtrarea din `build_messages` pe candidați din ture incluse întregi.
-- Rulezi V1 și V2 × top-k, plus ablațiile de header, de query și de deduplicare.
-- **Gata când:** tabelul are V0–V2 complet.
-
-### Pasul 9: V3, V4 și prompt caching (offline)
-
-- `src/shared/memory/contextualize.py`: prompt-ul din 4.8, care completează `context`, `terms_ctx`, `embedding_ctx`, `context_model`.
-- Experimentul de prompt caching cu cele trei variante.
-- **Gata când:** tabelul are V3–V4 și tabelul de timp de indexare cu și fără cache.
-
-### Pasul 10: V5 (opțional)
-
-- Reranker-ul în spatele unei interfețe. Măsori calitatea și latența suplimentară per request.
-
-### Pasul 11: Integrarea retrieval-ului în router ✅ (evaluarea în cluster rămâne de rulat)
-
-Implementat: retrieval în paralel cu rutarea de sesiune, cu fallback pe V0 dacă embedding-ul sau DB-ul pică; `RAG_VARIANT` (implicit V2, V0 când `memory` e dezactivat), `variant` în gateway, timpii pe etape în payload (`retrieval`: embed / search / rank / fetch).
-
-
-- Cea mai bună variantă rulabilă pe CPU (practic V1 sau V2) intră în router: embedding-ul query-ului și căutarea, în paralel cu rutarea de sesiune, cu fragmentele trimise în `build_messages`.
-- `retrieved_chunk_ids`, numărul de ture întregi și top-k-ul efectiv merg în payload și pe tură.
-- Câmpul `variant` în gateway și router, cu `ALLOW_VARIANT_OVERRIDE` (secțiunea 6).
-- **Gata când:** evaluarea cap-coadă în cluster (un subset al setului de date, prin gateway) confirmă rezultatele din harness, iar latențele pe etape sunt măsurate.
+| Parte | Cod |
+|---|---|
+| tabelele, migrarea | `src/database/` (`0001_initial.py`) |
+| fluxul unui mesaj (2), revendicarea, W1 | `src/moe_router/conversations.py` |
+| rutarea de sesiune (4.1), prompt-urile lungi | `src/router/session_routing.py`, `src/router/classifier_input.py` |
+| indexarea (W2), coada `index_jobs` | `src/moe_router/indexing.py` |
+| header, segmentare, chunking, BM25, embedding-uri, retrieval, asamblare, preseturi | `src/shared/memory/` |
+| setul de date, harness-ul, rapoartele | `research/rag_eval/` |
 
 ---
 
 ## 8. Limitări
 
-- **Mesaje simultane în aceeași sesiune** primesc același număr de tură, iar al doilea INSERT pică pe `UNIQUE`. Ipoteza e că clientul așteaptă răspunsul înainte de mesajul următor.
+- **Mesaje simultane în aceeași conversație:** al doilea primește 409 (`conversation_busy`) până se termină primul.
 - **Un prompt ambiguu la schimbarea subiectului** rămâne pe domeniul vechi până la primul prompt clar.
 - **Întrebările foarte vagi în sesiuni lungi** depind doar de turele recente (nu există rezumat).
 - **Plafonul de 20 de ture întregi** se aplică și pe modelele mari. Turele mai vechi intră doar prin fragmente, chiar dacă ar încăpea.
@@ -461,16 +359,15 @@ Implementat: retrieval în paralel cu rutarea de sesiune, cu fallback pe V0 dac�
 - **Tokenizer de referință unic**, compensat prin marja de 10%.
 - **Detectarea codului fără fence** e euristică, testată pe setul de date, nu pe cazul general.
 - **Prompt-uri lungi la clasificator:** `edges` găsește cererea doar la capete și doar dacă e despărțită de document printr-o linie goală. O cerere în mijloc sau lipită de text intră în rezerva început + final. Complexitatea iese `high` la aproape orice prompt lung (77–100% în test), indiferent de cerere.
-- **Prompt-ul prea lung pentru modelul ales** dă eroare, chiar dacă alt model din catalog l-ar primi. Extensii: escaladarea la un model cu context mai mare din același domeniu, apoi la cel general.
-- **Diferențe față de articol:** corpusul e o sesiune, contextul e generat de un model local mic, datele amestecă cod cu text în română, iar V3 se compară cu un baseline cu header, mai puternic decât chunk-ul gol.
-ddeci
+- **Prompt-ul prea lung pentru modelul ales** trece doar la `default_model`, chiar dacă alt model din catalog l-ar primi. Extensie: escaladarea la un model cu context mai mare din același domeniu.
+- **Diferențe față de articol:** corpusul e o sesiune, datele amestecă cod cu text în română, iar în locul contextului generat de LLM chunk-ul primește header-ul turei.
 ---
 
 ## 9. De implementat în viitor
 
 ### 9.1 Întrebarea separată de atașamente (odată cu interfața)
 
-**Ideea:** interfața are două câmpuri: unul pentru întrebare și unul pentru fișiere / text lung. Gateway-ul primește `prompt` (întrebarea) și un câmp opțional `attachments: [{name, content}]`. Structura vine de la utilizator, deci nu mai trebuie ghicită din text.
+**Ideea:** interfața are două câmpuri: unul pentru întrebare și unul pentru fișiere / text lung. `POST /v1/conversations/{id}/messages` primește `content` (întrebarea) și un câmp opțional `attachments: [{name, content}]`. Structura vine de la utilizator, deci nu mai trebuie ghicită din text.
 
 **Ce se simplifică atunci când cererea are atașamente:**
 
@@ -486,15 +383,15 @@ Rezolvă limitarea din secțiunea 8 despre prompt-urile lungi la clasificator: c
 **Segmentarea rămâne, ca fallback:**
 
 - utilizatorii tot vor lipi traceback-uri și cod în câmpul de întrebare;
-- clienții API (scripturi, `rag_eval`, clienți compatibili OpenAI) trimit doar `prompt`, deci `attachments` e opțional;
+- clienții API (scripturi, `rag_eval`, clienți compatibili OpenAI) trimit doar textul, deci `attachments` e opțional;
 - chunking-ul (`chunking.py`) folosește `segment()` ca să nu taie blocurile de cod. E nevoie de el și pentru fișierele atașate.
 
-Regula din router: cu `attachments`, întrebarea = `prompt` și documentul = atașamentele, fără euristici; fără ele, comportamentul de acum.
+Regula din router: cu `attachments`, întrebarea = `content` și documentul = atașamentele, fără euristici; fără ele, comportamentul de acum.
 
 **De decis la implementare:**
 
 - **Stocarea:** atașamentele separat de `turns.user_content` (tabel nou sau coloană JSON), nu serializate în text cu delimitatori pe care segmentarea ar trebui apoi să-i parseze.
 - **Bugetul:** întrebarea intră mereu întreagă, iar fișierele întregi doar dacă încap. Altfel sunt indexate imediat și intră prin RAG chiar în tura curentă (acum retrieval-ul caută doar în turele anterioare, `before_turn = next_turn`).
-- **Worker-ul** reconstruiește mesajul pentru model: întrebarea + fișierele cu numele lor (de ex. `<file name="x.py">…</file>`).
+- **Routerul** reconstruiește mesajul pentru model: întrebarea + fișierele cu numele lor (de ex. `<file name="x.py">…</file>`).
 
-**Atinge:** gateway (`src/gateway/main.py`), schema turelor + migrare, router (`classifier_input.py`, `retrieve`), worker, `shared/memory` (`header.py`, `chunking.py`), serviciul `memory` (chunking per fișier).
+**Atinge:** `moe_router/conversations.py` (corpul cererii, `retrieve`, asamblarea), schema turelor + migrare, `router/classifier_input.py`, `shared/memory` (`header.py`, `chunking.py`), `moe_router/indexing.py` (chunking per fișier).

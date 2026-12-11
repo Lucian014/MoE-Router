@@ -1,6 +1,5 @@
-{{- /* The indexer on its own (memory.indexer.separate): stored turns -> chunks with embeddings,
-       taken from the Postgres queue (several replicas never take the same turn). Without it
-       the router pods index (MOE_ROUTER_INDEXER=true). */ -}}
+{{- /* Indexes stored turns into embedded chunks; replicas share the Postgres queue without
+       taking the same turn. Without it the router pods index. */ -}}
 {{- if and .Values.memory.enabled .Values.memory.indexer.separate }}
 apiVersion: apps/v1
 kind: Deployment

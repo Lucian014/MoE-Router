@@ -6,14 +6,13 @@ The tables of an evaluation run (docs/rag-planv2.md 6), as Markdown.
 Retrieval (independent of the model): Recall@k (a gold chunk in the top k), MRR (over the pool),
 distinct turns in the top k, an outdated version in the top k. In context (per model profile):
 the gold reached the model, as a whole turn or as a fragment; context tokens; fragments.
-V3-V5 need the offline chunk context (step 9) and stay empty until then.
 """
 import json
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-PRESET_ROWS = ["V0", "V1", "V2", "V3", "V4", "V5"]
+PRESET_ROWS = ["V0", "V1", "V2"]
 
 
 def _mean(xs):

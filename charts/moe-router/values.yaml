@@ -1,91 +1,52 @@
-# The MoE Router on Kubernetes / OpenShift. Every setting is here; charts/moe-router/README.md
-# explains the choices. The models themselves run elsewhere (vLLM, Ollama, ... behind an
-# OpenAI-compatible URL): the chart deploys only the router and, optionally, its Postgres.
 
 image:
   repository: ghcr.io/lucian014/moe-router
-  # "" = the chart's appVersion. CI also publishes sha-<commit>, main and latest
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
-
-# More replicas = more requests at once. Each one loads the classifiers (~2 GB of memory) and
-# keeps its own per-model limit (max_concurrency in the registry).
 replicas: 1
 
-# ------------------------------------------------------------------------------- the models
-# The model catalog, as in src/moe_router/registry.example.yaml (which documents every field).
-# Rendered into the ConfigMap <release>-registry: the router re-reads it when it changes, so a
-# `helm upgrade` (or `oc edit configmap <release>-registry`) adds or removes a model with no
-# restart; an invalid edit is logged and the previous catalog kept.
-# Adding a model = one entry: its name, the categories it serves and, unless defaults.url fits,
-# its server's OpenAI-compatible URL. Categories: coding, text-rewrite, summarization,
-# translation, creative-writing, open-qa, math, brainstorming. Tiers: low, high.
 registry:
   defaults:
     url: http://vllm.models.svc:8000/v1
-    # env var holding the bearer token for the model servers ("" = none); its value: secretEnv
     api_key_env: ""
     max_concurrency: 4
     timeout_seconds: 120
-  default_model: general
-  models:
-    - name: general
-      served_name: Qwen/Qwen2.5-7B-Instruct    # the name at the server, when it differs
-      categories: [open-qa, brainstorming, creative-writing, text-rewrite, summarization, translation]
-    - name: coder
-      served_name: Qwen/Qwen2.5-Coder-7B-Instruct
-      categories: [coding, math]
+  default_model: ""
+  models: []
 
-# ------------------------------------------------------------------------------- secrets
-# Environment variables from a Secret: the model servers' token (the name in
-# registry.defaults.api_key_env), EMBEDDING_API_KEY, ... Either name an existing Secret (its
-# keys become env vars) or give the values here (the chart makes the Secret <release>-env).
+# Env vars from a Secret (the token named by registry.defaults.api_key_env, EMBEDDING_API_KEY, ...):
+# an existing Secret, or `values` from which the chart makes <release>-env.
 secretEnv:
   existingSecret: ""
   values: {}
-    # MODELS_API_KEY: "..."
 
-# Plain environment variables added to every router container: any setting of
-# src/moe_router/settings.py or src/shared/config.py (RAG_*, SHORT_PROMPT_MAX_WORDS, ...).
+# Plain env vars for the router containers: any setting of src/moe_router/settings.py, src/shared/config.py.
 env: {}
-  # RAG_TOP_K: "10"
 
-# ------------------------------------------------------------------------------- users
-# Who is calling (Authorization: Bearer <key> on every /v1 request):
-#   trusted  the API keys are issued and checked by a gateway in front of the router (OpenShift):
-#            whatever key arrives is accepted, each key is its own user. Only safe when nothing
-#            but that gateway reaches the router: keep networkPolicy on.
-#   keys     the router issues and checks them (python -m moe_router keys create USER)
-#   none     no keys (no memory either)
+# How the Bearer key on /v1 is checked:
+#   trusted  by a gateway in front; any key that arrives is accepted as its own user. Keep networkPolicy on.
+#   keys     by the router, which issues them (python -m moe_router keys create USER)
+#   none     no keys, no memory
 auth:
   mode: trusted
-  # a key found valid isn't looked up again for this long (a revoked key works this much longer)
-  keyCacheSeconds: 60
+  keyCacheSeconds: 60         # a revoked key keeps working up to this long
 
-# ------------------------------------------------------------------------------- memory
-# /v1/conversations: the router remembers each conversation in Postgres (needs auth keys or
-# trusted). Turns are indexed for search by an OpenAI-compatible embedding server.
+# Conversation memory in Postgres (/v1/conversations); needs auth.mode keys or trusted.
 memory:
   enabled: true
   embedding:
-    # POST {url}/embeddings; the model must give 1024 dimensions (bge-m3). Required with memory.
-    url: ""
+    url: ""                   # required: OpenAI-compatible, POST {url}/embeddings, 1024 dims (bge-m3)
     model: bge-m3
-    # its token, if it needs one: EMBEDDING_API_KEY in secretEnv
+    # token, if needed: EMBEDDING_API_KEY in secretEnv
   indexer:
-    # false: the router pods index the turns themselves (simplest). true: a Deployment of its own
-    # (<release>-indexer), so indexing doesn't share the router's CPU
-    separate: false
+    separate: false           # true: index in <release>-indexer instead of the router pods
     replicas: 1
     resources:
       requests: { cpu: 100m, memory: 512Mi }
       limits: { memory: 1Gi }
 
-# ------------------------------------------------------------------------------- Postgres
-# Needed with auth keys / trusted and memory. enabled: true runs Postgres + pgvector in the chart
-# (one pod, a PVC); false connects to `external` (the database must have the `vector` extension
-# available: the router's migration creates it).
+# enabled: Postgres + pgvector in the chart; false: `external` (the `vector` extension must be available).
 postgresql:
   enabled: true
   image:
@@ -95,10 +56,8 @@ postgresql:
   auth:
     database: moe_router
     username: moe
-    # "" = generated at install and kept across upgrades
-    password: ""
-    # an existing Secret instead, with the keys POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD
-    existingSecret: ""
+    password: ""              # "" = generated at install, kept across upgrades
+    existingSecret: ""        # instead: a Secret with POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD""
   external:
     host: ""
     port: 5432
@@ -112,25 +71,18 @@ postgresql:
   tolerations: []
   affinity: {}
 
-# ------------------------------------------------------------------------------- classifiers
-# The two Laya classifiers that pick a category and a tier for each request (CPU is enough).
-# Their weights are in the image (the commits pinned in src/shared/config.py).
 classifiers:
   device: cpu
   complexityThreshold: 0.5
-  # torch threads per pod (match the CPU limit)
-  threads: 2
-  # other weights without a new image: a PVC holding laya-domain-v4/ and laya-complexity-v2/
-  # (ReadWriteMany for several replicas), mounted at /checkpoints, where the router looks first
+  threads: 2                  # torch threads per pod: match the CPU limit
+  # PVC with laya-domain-v4/ and laya-complexity-v2/ overriding the image's weights (RWX for >1 replica)
   existingClaim: ""
 
-# ------------------------------------------------------------------------------- network
 service:
   type: ClusterIP
   port: 8080
 
-# OpenShift Route: the router from outside the cluster. Leave off when a gateway (3scale,
-# Connectivity Link, ...) exposes it: that gateway is then the only way in.
+# Leave off when a gateway exposes the router: it must be the only way in.
 route:
   enabled: false
   host: ""                    # "" = generated by OpenShift
@@ -138,7 +90,6 @@ route:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect
 
-# Plain Kubernetes Ingress, the same outside OpenShift.
 ingress:
   enabled: false
   className: ""
@@ -146,10 +97,8 @@ ingress:
   annotations: {}
   tls: []
 
-# Who may open connections to the router: only the pods / namespaces in `from` (plus the
-# router's own pods). With auth.mode trusted this is what makes the keys trustworthy: point it
-# at the gateway. The default is OpenShift's router (Routes / Ingresses). The chart's Postgres
-# always accepts only the router's pods.
+# Only `from` (plus the release's own pods) may reach the router: with auth.mode trusted, just the
+# gateway. Default: OpenShift's ingress router.
 networkPolicy:
   enabled: true
   from:
@@ -157,17 +106,14 @@ networkPolicy:
         matchLabels:
           policy-group.network.openshift.io/ingress: ""
 
-# ------------------------------------------------------------------------------- the pods
-# Loading the classifiers takes ~10-30 s; the startup probe allows up to startupSeconds.
-startupSeconds: 180
-# on SIGTERM: stop accepting requests, finish the ones running (streams included) for this long
-shutdownGraceSeconds: 60
+startupSeconds: 180           # startup probe budget (loading the classifiers takes ~10-30 s)
+shutdownGraceSeconds: 60      # on SIGTERM, time to finish running requests and streams
 
 resources:
   requests: { cpu: "1", memory: 2Gi }
   limits: { cpu: "2", memory: 3Gi }
 
-# OpenShift's restricted SCC sets the user (any UID works); elsewhere runAsUser 1001 is the image's
+# no runAsUser: OpenShift's restricted SCC assigns one (any UID works), elsewhere the image's 1001
 podSecurityContext:
   runAsNonRoot: true
   seccompProfile:

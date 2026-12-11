@@ -1,25 +1,4 @@
-"""
-moe_router/cli.py -- the commands of the image.
-
-    python -m moe_router serve [--registry PATH] [--host H] [--port P]
-    python -m moe_router registry check [PATH] [--probe]
-    python -m moe_router db upgrade | current                   the schema (Alembic)
-    python -m moe_router keys create USER [--name LABEL]        prints the new key, once
-    python -m moe_router keys list [--user USER] [--all]
-    python -m moe_router keys revoke ID_OR_PREFIX
-    python -m moe_router users list | delete USER               delete: with keys and conversations
-    python -m moe_router index                                  the indexer, as its own process
-    python -m moe_router index --reindex [--force] | --status
-
-`registry check` validates a registry file and prints the routing table (exit 1 on errors), with
---probe it also asks every model's server and shows the table with the models that answer. Use it
-before applying a ConfigMap, or in CI.
-
-`db`, `keys`, `users` and `index` use the database (POSTGRES_*); `keys create` makes the user
-when it doesn't exist yet. `index --reindex` queues every turn not indexed with the current rules
-and embedding model (and those that ran out of attempts) for the indexers; with --force it
-rebuilds every turn itself, here and now.
-"""
+"""The image's commands: serve, registry check, db, keys, users, index (`moe-router --help`)."""
 from __future__ import annotations
 
 import argparse
@@ -87,7 +66,6 @@ def check(args) -> int:
     return 0
 
 
-# ------------------------------------------------------------------ database
 DATABASE_DIR = Path(__file__).resolve().parents[1] / "database"
 
 
@@ -111,8 +89,7 @@ def db(args) -> int:
 
 
 def _wait_for_database(seconds: float) -> None:
-    """Until Postgres accepts a connection, for at most `seconds` (a pod's init container starts
-    together with the database). The last error is raised when the time is up."""
+    """Waits up to `seconds` for Postgres (an init container may start with it), then raises the last error."""
     import time
 
     from sqlalchemy import create_engine, text
@@ -138,7 +115,6 @@ def _wait_for_database(seconds: float) -> None:
 
 
 def _run(coro) -> int:
-    """Runs a database command and closes the connection pool."""
     from database import dispose_engine
 
     async def go():

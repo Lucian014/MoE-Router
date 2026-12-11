@@ -1,17 +1,5 @@
-"""
-moe_router/proxy.py -- forwards a chat-completions request to the chosen model's server.
-
-    upstreams = Upstreams()
-    reply = await upstreams.forward(model, served_name, body, stream)   # Forwarded, or raises Unavailable
-
-Per model at most `max_concurrency` requests at once (per router replica); a request waits up to
-MOE_ROUTER_QUEUE_TIMEOUT_SECONDS for a slot. The body goes as it came, with `model` = the name at
-the server and `max_tokens` = the model's max_output_tokens when the client sets no limit.
-
-Unavailable (the caller may try another model): no slot in time, the server unreachable or timing
-out, or a 5xx answer -- all before anything was sent to the client. A 4xx answer is the client's
-problem and is returned as it is. A stream that fails midway just ends: its start is already sent.
-"""
+"""Forwards a chat-completions request to the chosen model's server, with a per-model concurrency limit
+(per router replica). Unavailable is raised only before anything reached the client; 4xx answers pass through."""
 from __future__ import annotations
 
 import asyncio
@@ -23,7 +11,7 @@ import httpx
 
 from moe_router.registry import Model
 
-# hop-by-hop / recomputed headers that must not be copied from the server's answer
+# hop-by-hop or recomputed headers: not copied from the server's answer
 _DROP = {"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive", "server", "date"}
 
 
@@ -37,11 +25,8 @@ class Unavailable(Exception):
 class Forwarded:
     status_code: int
     headers: dict[str, str]
-    body: bytes | None = None                       # a complete answer
-    stream: AsyncIterator[bytes] | None = None      # or the server's bytes as they come
-    # a stream's cleanup (the server's connection + the model's slot); idempotent. Called when the
-    # stream ends, and by the caller after the response: a stream never started (the client
-    # left first) would otherwise keep its slot
+    body: bytes | None = None
+    stream: AsyncIterator[bytes] | None = None
     close: Callable[[], Awaitable[None]] | None = None
 
 
@@ -73,8 +58,9 @@ class Upstreams:
         return sem
 
     async def forward(self, model: Model, served_name: str, body: dict, stream: bool) -> Forwarded:
+        """Raises Unavailable (the caller may try another model). A stream holds its slot until it ends or close()."""
         sem = self._slot(model)
-        if sem.locked():                # wait for a slot (a free one is taken without waiting)
+        if sem.locked():                # busy: wait up to queue_timeout for a slot
             try:
                 await asyncio.wait_for(sem.acquire(), self.queue_timeout)
             except TimeoutError:
@@ -138,7 +124,7 @@ class Upstreams:
                 async for chunk in response.aiter_bytes():
                     yield chunk
             except httpx.HTTPError:
-                pass                    # the start is already sent: the stream just ends
+                pass                    # the start is already sent: just end the stream
             finally:
                 await close()
 

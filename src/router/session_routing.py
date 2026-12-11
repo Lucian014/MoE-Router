@@ -1,17 +1,6 @@
-"""
-router/session_routing.py -- which domain and complexity a prompt is routed on, given its session
-(docs/rag-planv2.md 4.1). Pure: the classifiers are passed in, so the rules are testable without them.
-
-The classifiers only ever see the current prompt, as in training. The session supplies the context.
-The rules are language-independent (no word lists):
-  1. short prompt (at most short_prompt_max_words words) and the session has a state
-       -> inherit domain + complexity, without classifying. On such prompts the domain classifier
-          can be confidently wrong ("continua" -> summarization 0.91)
-  2. otherwise classify the prompt
-  3. ambiguous domain (top probability < min_confidence, or top two closer than min_margin)
-     and the session has a state -> inherit BOTH (an ambiguous prompt is most likely a follow-up)
-  4. no state yet (first turn): the classifiers' answer as it is
-"""
+"""Which domain and complexity a prompt is routed on, given its session; pure (classifiers passed in).
+A short prompt (the classifier can be confidently wrong on those) or one with an ambiguous domain inherits
+the session's last domain AND complexity; otherwise, and on the first turn, the classifiers decide."""
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -19,7 +8,7 @@ from shared.config import ClassifierSettings, RouterSettings
 
 
 def _default(settings, name: str):
-    """The default of a setting, so the rules' defaults are the deployed ones (no second copy)."""
+    """So the rules' defaults are the deployed settings' defaults (no second copy)."""
     return settings.model_fields[name].default
 
 
@@ -54,8 +43,6 @@ class RoutingDecision:
     reason: str                            # classified | first-turn | short-prompt | ambiguous-domain
     predicted_domain: str | None = None    # None when the classifiers were skipped
     predicted_complexity: float | None = None
-    domain_prediction: object = None       # the classifiers' outputs, for the routing metadata
-    complexity_prediction: object = None
 
 
 def is_short(prompt: str, rules: RoutingRules) -> bool:
@@ -72,7 +59,7 @@ def is_ambiguous(probabilities: dict[str, float], rules: RoutingRules) -> bool:
 
 def decide(prompt: str, state: SessionState | None, classify: Callable[[str], tuple],
            rules: RoutingRules) -> RoutingDecision:
-    """`classify(prompt)` -> (domain prediction, complexity prediction), as router.classify()."""
+    """`classify(prompt)` -> (domain prediction, complexity prediction)."""
     has_state = state is not None and state.usable
 
     if has_state and is_short(prompt, rules):
@@ -91,8 +78,6 @@ def decide(prompt: str, state: SessionState | None, classify: Callable[[str], tu
         reason="classified" if has_state else "first-turn",
         predicted_domain=domain.category,
         predicted_complexity=complexity.score,
-        domain_prediction=domain,
-        complexity_prediction=complexity,
     )
 
 
@@ -108,6 +93,4 @@ def _inherit(state: SessionState, rules: RoutingRules, reason: str,
         reason=reason,
         predicted_domain=domain.category if domain else None,
         predicted_complexity=complexity.score if complexity else None,
-        domain_prediction=domain,
-        complexity_prediction=complexity,
     )

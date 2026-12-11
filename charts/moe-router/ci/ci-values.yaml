@@ -1,7 +1,5 @@
-# The CI install on a kind cluster (.github/workflows/ci.yml, job `chart-install`), sized for a
-# GitHub runner (4 CPUs, 16 GB). No model or embedding server in the cluster: the smoke test
-# checks everything up to them (migrations, classifiers, keys, conversations, routing decisions).
-# image.repository / image.tag are set by the workflow to the image built for the same commit.
+# CI install on kind (ci.yml job `chart-install`), sized for a GitHub runner. No model or embedding
+# server: the smoke test stops before them. The workflow sets image.repository / image.tag.
 
 registry:
   defaults:

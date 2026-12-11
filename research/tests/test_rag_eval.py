@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rag_eval"))
@@ -19,6 +20,7 @@ from harness import (  # noqa: E402
     index_sessions,
     main_configs,
 )
+from ollama_embedding import OllamaEmbeddingClient, model_is_listed  # noqa: E402
 from report import write_report  # noqa: E402
 
 from shared.memory.analyzer import analyze  # noqa: E402
@@ -89,7 +91,7 @@ def test_harness_runs_end_to_end(tmp_path):
     meta = {"sessions": 2, "turns": 24, "questions": questions, "chunks": 1, "chunker_version": "1",
             "embedding_model": "bag-of-words", "models": [m.__dict__ for m in models]}
     text = write_report(rows, meta, tmp_path / "report.md")
-    assert "| V2@10 |" in text and "| V3 | — |" in text and "## Ablations" in text
+    assert "| V2@10 |" in text and "## Ablations" in text
 
 
 # ------------------------------------------------------------------ judge_retrieval.py (no network)
@@ -144,3 +146,46 @@ def test_judge_retrieval_end_to_end(tmp_path):
     text = write_judge_report(metrics, judged, {"sessions": 2, "questions": questions, "judged": len(judged),
                                                 "judge_model": "fake"}, tmp_path / "report.md")
     assert "| V2@10 |" in text and "## Judge vs gold labels" in text
+
+
+# ------------------------------------------------------------------ ollama_embedding.py
+def test_ollama_embedding_client_batches_and_checks_the_count():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2]] * len(body["input"])})
+
+    client = OllamaEmbeddingClient("http://ollama:11434", transport=httpx.MockTransport(handler))
+    assert asyncio.run(client.embed(["a", "b"])) == [[0.1, 0.2], [0.1, 0.2]]
+    assert seen == [{"model": "bge-m3", "input": ["a", "b"], "truncate": False}]
+    assert asyncio.run(client.embed([])) == []
+
+    broken = OllamaEmbeddingClient("http://o", transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"embeddings": [[0.1]]})))
+    with pytest.raises(RuntimeError, match="asked for 2"):
+        asyncio.run(broken.embed(["a", "b"]))
+
+
+def test_embedding_health_needs_the_model_pulled():
+    def tags(models):
+        return httpx.MockTransport(lambda request: httpx.Response(200, json={"models": [{"name": m} for m in models]}))
+
+    asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["bge-m3:latest"])).health())
+    with pytest.raises(RuntimeError, match="not pulled"):
+        asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["gemma3:1b"])).health())
+
+
+@pytest.mark.parametrize("model, names, expected", [
+    ("gemma3:1b", ["gemma3:1b", "qwen2.5:3b"], True),
+    ("gemma3:4b", ["gemma3:1b"], False),
+    ("llama3", ["llama3:latest"], True),           # pulled without a tag
+    ("llama3:8b", ["llama3:latest"], False),
+])
+def test_ollama_model_is_listed(model, names, expected):
+    assert model_is_listed({"models": [{"name": n} for n in names]}, model) is expected
+
+
+def test_ollama_model_is_listed_empty_response():
+    assert model_is_listed({}, "gemma3:1b") is False

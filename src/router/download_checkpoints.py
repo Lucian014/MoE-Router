@@ -1,21 +1,5 @@
-"""
-download_checkpoints.py -- fetch the Laya classifiers from Hugging Face (public repos).
-
-    CHECKPOINT_DIR/<DOMAIN_CHECKPOINT_NAME>/       (shared/config.py: laya-domain-v4)
-    CHECKPOINT_DIR/<COMPLEXITY_CHECKPOINT_NAME>/   (laya-complexity-v2)
-
-The folders router/classifier.py looks for. Only what the classifier loads (laya.Agent): the
-config, the weights, the tokenizer and the encoder's config (~650 MB each), at the commits pinned
-in shared/config.py (DOMAIN_REVISION, COMPLEXITY_REVISION), so every image gets the same weights.
-
-The image build runs it (Dockerfile, stage `classifiers`); locally:
-
-    python src/router/download_checkpoints.py             # -> src/router/checkpoints/
-
-Settings (shared/config.py, CheckpointSettings): CHECKPOINT_DIR, DOMAIN_REPO / DOMAIN_REVISION,
-COMPLEXITY_REPO / COMPLEXITY_REVISION, HF_TOKEN (only for a private fork). A second run only
-re-checks the files: huggingface_hub keeps its metadata in <dir>/.cache.
-"""
+"""Downloads the two Laya checkpoints from Hugging Face into CHECKPOINT_DIR (default src/router/checkpoints/),
+only the files laya.Agent loads, at the revisions pinned in shared/config.py so every image gets the same weights."""
 import sys
 from pathlib import Path
 

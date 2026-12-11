@@ -1,8 +1,6 @@
 from database.base import Base
 
-# Re-export every table's public pieces here too, so callers can do
-# `from database import TurnRepository` instead of reaching into
-# `database.models.turn`. Add one line per new table.
+# every table's public names, re-exported: add one line per new table
 from database.models.api_key import ApiKey, ApiKeyRepository  # noqa: F401
 from database.models.chat_session import BUSY, CLAIMED, MISSING, ChatSession, ChatSessionRepository  # noqa: F401
 from database.models.chunk import Chunk, ChunkCandidate, ChunkFragment, ChunkRepository  # noqa: F401

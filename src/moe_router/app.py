@@ -1,32 +1,5 @@
-"""
-moe_router/app.py -- the HTTP API (OpenAI-compatible).
-
-    POST /v1/chat/completions   the request goes to a model and its answer comes back as the server
-                                gave it (JSON, or SSE with "stream": true).
-                                  model "auto" (or none): routed -- the last user message is
-                                    classified (domain + complexity) and the registry picks the
-                                    model; if that model can't answer, default_model does
-                                  model "<name>" from GET /v1/models: that model, no fallback
-                                The decision is in the response headers: x-moe-router-model,
-                                -reason, -category, -complexity
-    POST /v1/route              the same decision, without calling the model (JSON body: a
-                                chat-completions body or {"prompt": "..."})
-    GET  /v1/models             "auto" + every enabled model, with its categories, tier and whether
-                                its server answers (field `moe_router`)
-    /v1/conversations           conversations the router remembers (MOE_ROUTER_MEMORY=true):
-                                conversations.py
-    GET  /health                liveness: the process answers
-    GET  /ready                 readiness: a registry is loaded, the classifiers are ready (and
-                                the database answers, when keys or memory are on)
-
-/v1/chat/completions is stateless: the client sends the whole conversation. With
-MOE_ROUTER_AUTH=keys every /v1 request needs `Authorization: Bearer <key>` (auth.py).
-
-Background tasks: the registry file is re-read every MOE_ROUTER_RELOAD_SECONDS and swapped in
-when it changed and is valid (an invalid one is logged and the previous registry kept); every
-model's server is checked every MOE_ROUTER_HEALTH_SECONDS (health.py); with memory, the indexer
-runs here too unless MOE_ROUTER_INDEXER=false (indexing.py).
-"""
+"""The OpenAI-compatible HTTP API: model "auto" is classified and routed via the registry (falling back to
+default_model), a named model is used as is; the registry is hot-reloaded and model servers health-checked."""
 from __future__ import annotations
 
 import asyncio
@@ -58,7 +31,7 @@ Classify = Callable[[str], tuple]
 
 
 def laya_classifier() -> Classify:
-    """The two Laya classifiers (router/classifier.py), loaded once (slow: seconds)."""
+    """Loads the domain and complexity classifiers (slow: seconds)."""
     from router.classifier import load_classifiers, predict_complexity, predict_domain
     load_classifiers()
     return lambda text: (predict_domain(text), predict_complexity(text))
@@ -68,7 +41,7 @@ def laya_classifier() -> Classify:
 class Routed:
     model: Model
     reason: str                         # match | other-level | fallback:* | requested
-    domain: object | None = None        # the classifiers' predictions (None: model asked by name)
+    domain: object | None = None        # None: model asked by name
     complexity: object | None = None
     classify_ms: float = 0.0
 
@@ -90,15 +63,14 @@ class State:
         self.conversations = None                   # Conversations, with memory on
         self.indexer = None                         # Indexer, when it runs in this process
         self.registry: Registry | None = None
-        self.registry_error: str | None = None      # the last rejected version of the file
-        self._rejected: str | None = None           # its digest: logged once, not on every poll
+        self.registry_error: str | None = None      # why the last edit of the file was rejected
+        self._rejected: str | None = None           # rejected file's digest: logged once, not per poll
         self.classify: Classify | None = None
-        # one prediction at a time: the tokenizers are not safe to share between threads
+        # the tokenizers are not thread-safe: one prediction at a time
         self._classify_lock = threading.Lock()
 
-    # ---------------------------------------------------------------- routing
     def predict(self, text: str):
-        """The classifiers, one call at a time (call it from a thread)."""
+        """Blocking: call it from a thread."""
         with self._classify_lock:
             return self.classify(text)
 
@@ -109,7 +81,6 @@ class State:
         model, reason = registry.select(domain.category, complexity.level, self.monitor.up(registry))
         return Routed(model, reason, domain, complexity, classify_ms)
 
-    # ---------------------------------------------------------------- registry + checks
     def use_registry(self, registry: Registry, how: str) -> None:
         self.registry, self.registry_error, self._rejected = registry, None, None
         log.info("registry %s from %s: %s", how, self.settings.registry,
@@ -212,8 +183,7 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # an invalid registry at start-up stops the start (the errors are in the log); later
-        # an invalid edit only keeps the previous one
+        # an invalid registry fails start-up; later, an invalid edit just keeps the previous one
         state.use_registry(load_registry(settings.registry), "loaded")
         state.classify = await asyncio.to_thread(classifier)
         tasks = [asyncio.create_task(state.watch_registry()), asyncio.create_task(state.watch_health())]
@@ -238,7 +208,7 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
         finally:
             if state.indexer is not None:
                 state.indexer.stop()
-                try:                            # the turn in progress, then it stops
+                try:                            # let it finish the turn in progress
                     await asyncio.wait_for(indexer_task, 10)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     pass
@@ -328,13 +298,13 @@ def create_app(settings: Settings | None = None, classifier: Callable[[], Classi
         text = req.prompt if req.prompt is not None else last_user_text(req.messages or [])
         if not text or not text.strip():
             return openai_error(400, "no prompt: send `messages` with a user message, or `prompt`")
-        reg = state.registry                    # one registry for the whole request
+        reg = state.registry                    # one registry for the whole request (it may be reloaded)
         routed = await state.route(reg, text)
         model, domain, complexity = routed.model, routed.domain, routed.complexity
         return {
             "model": model.name,
             "served_name": state.monitor.served_name(model),
-            "reason": routed.reason,            # match | other-level | fallback:no-model | fallback:unavailable
+            "reason": routed.reason,
             "category": domain.category,
             "category_confidence": _r(domain.confidence),
             "category_probabilities": {k: _r(v) for k, v in domain.probabilities.items()},

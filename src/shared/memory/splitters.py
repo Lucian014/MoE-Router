@@ -1,12 +1,5 @@
-"""Splitters: cut one segment that is too long into pieces of at most ~max_tokens
-(docs/rag-planv2.md 4.3, step 2). One strategy per segment kind, never per conversation category.
-
-Every splitter returns pieces that join back to the segment's text exactly. Small parts are packed
-greedily up to max_tokens, so a long segment becomes a few full pieces, not many tiny ones.
-
-Where Markdown structure matters (headings, list items) the boundaries come from the same parser
-as the segmentation; code is cut by indentation and blank lines, the same way in any language.
-"""
+"""Cut a too-long segment into pieces of ~max_tokens, one strategy per segment kind.
+Pieces always join back to the segment's text exactly."""
 import re
 from collections.abc import Callable
 from typing import Protocol
@@ -23,7 +16,6 @@ class Splitter(Protocol):
     def split(self, seg: Segment, max_tokens: int, count: Count) -> list[str]: ...
 
 
-# ------------------------------------------------------------------ helpers
 def pack(parts: list[str], max_tokens: int, count: Count) -> list[str]:
     """Join consecutive parts while the result stays within max_tokens."""
     out: list[str] = []
@@ -36,8 +28,7 @@ def pack(parts: list[str], max_tokens: int, count: Count) -> list[str]:
 
 
 def hard_cut(text: str, max_tokens: int, count: Count) -> list[str]:
-    """Last resort (a minified JSON line, a sentence of 2000 words): prefixes of at most
-    max_tokens, preferring to cut after whitespace."""
+    """Last resort (e.g. minified JSON): prefixes of at most max_tokens, preferably cut after whitespace."""
     out = []
     while text and count(text) > max_tokens:
         lo, hi = 1, len(text)
@@ -72,8 +63,7 @@ def _split_at(lines: list[str], starts: set[int]) -> list[str]:
 
 
 def _paragraphs(text: str) -> list[str]:
-    """Paragraphs with their trailing blank lines: a new one starts at a non-blank line that
-    follows a blank one."""
+    """Paragraphs, each with its trailing blank lines."""
     lines = lines_of(text)
     starts = {i for i in range(1, len(lines)) if lines[i].strip() and not lines[i - 1].strip()}
     return _split_at(lines, starts)
@@ -93,7 +83,6 @@ def _refine(parts: list[str], max_tokens: int, count: Count, finer: Callable[[st
     return out
 
 
-# ------------------------------------------------------------------ splitters
 class ProseSplitter:
     """Headings (from the Markdown parser), then paragraphs, then sentences, then a hard cut."""
 
@@ -107,11 +96,9 @@ class ProseSplitter:
 
 
 class CodeSplitter:
-    """By indentation, in any language: a unit starts at an unindented line after a blank line
-    (a function, a class, a block of statements), so decorators and comments right above a
-    definition stay with it. A unit still too long is cut the same way one indentation level
-    deeper (the methods of a class), then by blank lines, lines, a hard cut. Fence lines stay with
-    the first / last piece."""
+    """Language-agnostic: a unit starts at an unindented line after a blank line (so decorators and comments
+    stay with their definition); too-long units are cut one indent level deeper, then by blank lines, lines,
+    hard cut. Fence lines stay with the first / last piece."""
 
     def split(self, seg: Segment, max_tokens: int, count: Count) -> list[str]:
         head, body, tail = _strip_fence(_split_lines(seg.text))
@@ -132,7 +119,7 @@ class CodeSplitter:
 
 
 class LogSplitter:
-    """By lines, packed from the end: the exception and the last frames stay together."""
+    """Lines packed from the end, so the exception and the last frames stay together."""
 
     def split(self, seg: Segment, max_tokens: int, count: Count) -> list[str]:
         lines = _refine(_split_lines(seg.text), max_tokens, count, lambda p: hard_cut(p, max_tokens, count))
@@ -175,7 +162,6 @@ SPLITTERS: dict[str, Splitter] = {
 }
 
 
-# ------------------------------------------------------------------ code helpers
 def _is_fence_line(line: str, closing: bool = False) -> bool:
     body = line.strip()
     if closing:
@@ -198,7 +184,7 @@ def _indent(line: str) -> int:
 
 
 def _inner_indent(lines: list[str]) -> int:
-    """The smallest indentation of the unit's body (its lines after the first)."""
+    """Smallest indentation of the unit's lines after the first."""
     indents = [_indent(line) for line in lines[1:] if line.strip()]
     return min(indents) if indents else 0
 

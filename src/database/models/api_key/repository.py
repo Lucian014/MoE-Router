@@ -12,7 +12,7 @@ from database.models.user.schema import User
 
 
 class ApiKeyRepository:
-    """Data access for `api_keys`. Only flushes; get_session() owns the transaction."""
+    """Only flushes; get_session() owns the transaction."""
 
     def __init__(self, session: AsyncSession):
         self._session = session
@@ -34,10 +34,8 @@ class ApiKeyRepository:
         return row[0], row[1]
 
     async def authenticate_or_register(self, key_hash: str, user_name: str, prefix: str) -> tuple[ApiKey, User] | None:
-        """For keys issued elsewhere (MOE_ROUTER_AUTH=trusted): the key's user, made with the key the
-        first time it is seen. A revoked key stays refused (None): it is still there, so it is not
-        made again. Two first requests with the same key at once end up with the same user: the
-        second insert waits for the first one's row and then does nothing."""
+        """For keys issued elsewhere (MOE_ROUTER_AUTH=trusted): creates user and key on first sight; a revoked
+        key stays refused (None). Concurrent first requests converge: the second insert waits on the first's row."""
         if (found := await self.authenticate(key_hash)) is not None:
             return found
         await self._session.execute(insert(User).values(name=user_name).on_conflict_do_nothing(

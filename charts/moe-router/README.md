@@ -14,8 +14,9 @@ gateway (checks the API keys) --> Service moe-router --> pods: python -m moe_rou
 
 ## Install
 
-The least an install needs: the models (`registry`) and the embedding server
-(`memory.embedding.url`). The classifiers are in the image: a pod downloads nothing. A values file
+The least an install needs: the models (`registry.models`), the default model
+(`registry.default_model`) and the embedding server (`memory.embedding.url`). The chart has no
+models of its own. The classifiers are in the image: a pod downloads nothing. A values file
 of your own, e.g. `my-values.yaml`:
 
 ```yaml
@@ -26,7 +27,7 @@ registry:
   defaults:
     url: http://vllm.models.svc:8000/v1
     api_key_env: MODELS_API_KEY
-  default_model: general
+  default_model: general                # required: one of the models below (--set registry.default_model=...)
   models:
     - { name: general, served_name: Qwen/Qwen2.5-7B-Instruct, categories: [open-qa, brainstorming, creative-writing, text-rewrite, summarization, translation] }
     - { name: coder, served_name: Qwen/Qwen2.5-Coder-7B-Instruct, categories: [coding, math] }
@@ -48,7 +49,8 @@ oc get pods -l app.kubernetes.io/instance=moe -w      # Running 1/1 = ready
 ```
 
 `helm template moe charts/moe-router -f my-values.yaml` fails with a message on settings that can't
-work (memory without an embedding URL, memory without keys, no models, ...).
+work (memory without an embedding URL, memory without keys, no models, no default model or one
+that isn't in `models`, ...).
 
 ## What runs
 

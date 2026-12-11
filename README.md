@@ -23,11 +23,12 @@ thesis version: tag `licenta-v1`.
 | `compose.yaml`, `compose/` | the router + Postgres on one machine, with its Ollama |
 | `src/router/` | the classifiers (Laya: domain, complexity) and the conversation routing rules |
 | `src/shared/` | settings of the classifiers / memory, the memory library (`shared/memory/`) |
-| `src/memory/` | indexing one stored turn into chunks (the queue around it: `moe_router/indexing.py`) |
 | `src/database/` | Postgres + pgvector: users, keys, conversations, memory, the index queue; Alembic |
 | `research/` | classifier training, RAG and classifier evaluation; never in an image |
 | `tests/` | pytest; the Postgres ones skip without one |
+| `docs/architecture.drawio`, `.md` | the module diagram (draw.io); one conversation message, the pods |
 | `docs/rag-planv2.md` | the design of the conversation memory |
+| `docs/roadmap.md` | what comes next: gateway, monitoring, the classifier training harness |
 
 ```bash
 cd src && python -m moe_router registry check moe_router/registry.example.yaml --probe

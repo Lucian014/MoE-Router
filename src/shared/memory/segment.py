@@ -1,30 +1,5 @@
-"""Segmentation: split a text into typed segments (docs/rag-planv2.md 4.3, step 1).
-
-    prose | code | log | math | list | table
-
-The segments cover the text exactly and in order: joining their `.text` gives the original back,
-so every chunk is a slice of what the user or the model wrote.
-
-Two stages, no word lists and no programming-language knowledge:
-
-1. Markdown structure, from a CommonMark parser (markdown-it-py) -- the same reading a chat UI
-   makes of the text:
-       fenced block (``` or ~~~, closed or not)   code, `lang` = the fence's info string
-       $$ ... $$  and  \\[ ... \\]                    math
-       table (header row + |---| row)             table
-       bullet / numbered list                     list
-       everything else (paragraphs, headings, quotes, indented blocks, HTML): text, see 2.
-2. Code and logs pasted WITHOUT a fence, recognised by the shape of their lines inside the text
-   of stage 1: a run of at least MIN_UNFENCED_LINES "technical" lines becomes a code or log
-   segment, the rest is prose. A line looks like
-       log    a timestamp or a [TAG] first; a file:line reference (main.py:42, List.jsx:12:15,
-              "main.py", line 42); an exception name (ValueError:, java.lang.NullPointerException:);
-              columns aligned with runs of spaces (kubectl / pytest output)
-       code   ending in { or } (or ; on a short or symbol-heavy line) -- indented (unless it ends a sentence) -- several of {}()[];=<>
-              and ending like code -- a first word in capitals with no sentence end (SQL)
-   Shapes, not keywords, so they hold for any programming language. Pasted code with none of
-   these shapes (a few import lines) stays prose: it is still indexed, only cut less precisely.
-"""
+"""Split a text into typed segments (prose | code | log | math | list | table) that join back to it exactly.
+Markdown structure comes from markdown-it; unfenced code and logs are recognised by line shape, not keywords."""
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -34,7 +9,6 @@ from mdit_py_plugins.dollarmath.index import math_block_dollar
 from mdit_py_plugins.texmath.index import make_block_func
 from mdit_py_plugins.texmath.index import rules as texmath_rules
 
-KINDS = ("prose", "code", "log", "math", "list", "table")
 MIN_UNFENCED_LINES = 3
 
 _CODE_SYMBOLS = set("{}()[];=<>")
@@ -48,13 +22,11 @@ _TIMESTAMP_SEPARATORS = set("-:/.T")
 class Segment:
     kind: str
     text: str
-    lang: str | None = None          # for code: the fence's info string ("python"), when given
+    lang: str | None = None          # code: the fence's info string
 
 
-# ------------------------------------------------------------------ the Markdown parser
 def _with_map(rule: Callable) -> Callable:
-    """Make a math block rule record the lines it consumed (texmath's rules don't) and leave no
-    trace when the parser only asks whether it matches (silent: the plugins push tokens anyway)."""
+    """Make a math block rule set token.map (texmath's don't) and push nothing in silent mode (the plugins do)."""
     def wrapped(state, start, end, silent):
         pushed, line = len(state.tokens), state.line
         found = rule(state, start, end, silent)
@@ -79,7 +51,7 @@ def parser() -> MarkdownIt:
 
 
 def lines_of(text: str) -> list[str]:
-    """Lines with their endings, split exactly where the parser splits them (\\n, \\r\\n, \\r)."""
+    """Lines with their endings, split where the parser splits them (\\n, \\r\\n, \\r)."""
     lines, start, i = [], 0, 0
     while i < len(text):
         if text[i] in "\r\n":
@@ -94,8 +66,7 @@ def lines_of(text: str) -> list[str]:
 
 
 def blocks(text: str, level: int = 0) -> list:
-    """The parser's block tokens at `level` (0 = top level) that open a block, in order; each
-    has .type, .info and .map = [first line, end line)."""
+    """The parser's block-opening tokens at `level` (0 = top), in order; .map = [first line, end line)."""
     return [tok for tok in parser().parse(text)
             if tok.level == level and tok.map is not None and tok.nesting >= 0]
 
@@ -109,7 +80,7 @@ def _kind(token_type: str) -> str:
         return "table"
     if token_type in ("bullet_list_open", "ordered_list_open"):
         return "list"
-    return "text"                     # judged line by line in stage 2
+    return "text"                     # judged line by line by _split_unfenced
 
 
 def segment(text: str) -> list[Segment]:
@@ -136,8 +107,7 @@ def segment(text: str) -> list[Segment]:
 
 
 def _join_text(pieces):
-    """Consecutive text pieces become one, so a run of unfenced code split by blank lines (two
-    Markdown paragraphs) is judged as a whole."""
+    """Join consecutive text pieces, so unfenced code split by blank lines is judged as a whole."""
     out: list[tuple[str, str, str | None]] = []
     for p in pieces:
         if out and p[0] == "text" and out[-1][0] == "text":
@@ -147,14 +117,13 @@ def _join_text(pieces):
     return out
 
 
-# ------------------------------------------------------------------ unfenced code and logs
 def _looks_like_log(body: str) -> bool:
     first = body.split()[0]
     bare = first.strip("[]()")
     # 2024-05-01 / 12:03:44 / [2024-05-01T12:03:44]
     if bare[:1].isdigit() and sum(c.isdigit() for c in bare) >= 4 and _TIMESTAMP_SEPARATORS & set(bare):
         return True
-    # [INFO] / [WARN]: a short tag in brackets, first
+    # [INFO] / [WARN]
     if first.startswith("[") and first.rstrip(":").endswith("]") and first.strip("[]:").isalpha():
         return True
     # columns aligned with runs of spaces: kubectl describe, pytest, tabular tool output
@@ -175,8 +144,7 @@ def _looks_like_log(body: str) -> bool:
 
 
 def _is_exception_name(token: str) -> bool:
-    """`Name:` where Name is an identifier (or dotted path) in CamelCase with at least two
-    capitals in its last part: ValueError:, NullPointerException:, jose.exceptions.JWTError:."""
+    """`Name:` with a CamelCase (possibly dotted) identifier, >= 2 capitals in the last part: ValueError:."""
     if not token.endswith(":") or len(token) < 4:
         return False
     parts = token[:-1].split(".")
@@ -191,7 +159,7 @@ def _is_file_name(path: str) -> bool:
 
 
 def _line_kind(line: str) -> str | None:
-    """'log', 'code' or None (prose) for one non-blank line, from its shape only."""
+    """'log', 'code' or None (prose), from the line's shape only."""
     text = line.rstrip("\r\n")
     body = text.strip()
     if not body:
@@ -216,12 +184,12 @@ def _line_kind(line: str) -> str | None:
 
 
 def _split_unfenced(text: str) -> list[Segment]:
-    """Prose with runs of >= MIN_UNFENCED_LINES code / log lines cut out as code / log segments.
-    Blank lines inside a run don't end it; the run's kind is the majority of its lines."""
+    """Cut runs of >= MIN_UNFENCED_LINES code / log lines out of prose. Blank lines don't end a run;
+    its kind is the majority of its lines (ties go to log)."""
     lines = lines_of(text)
     kinds = [_line_kind(line) if line.strip() else "blank" for line in lines]
     out: list[Segment] = []
-    start = 0                         # start of the pending prose
+    start = 0                         # start of pending prose
     i = 0
     while i < len(lines):
         if kinds[i] not in ("code", "log"):
@@ -247,7 +215,7 @@ def _split_unfenced(text: str) -> list[Segment]:
 
 
 def _merge_neighbours(segments: list[Segment]) -> list[Segment]:
-    """Two prose segments in a row (e.g. blank lines between blocks) become one."""
+    """Merge consecutive prose segments."""
     out: list[Segment] = []
     for s in segments:
         if out and s.kind == "prose" and out[-1].kind == "prose":

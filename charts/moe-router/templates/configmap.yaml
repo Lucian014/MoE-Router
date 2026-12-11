@@ -1,5 +1,3 @@
-{{- /* The router's settings as env vars (src/moe_router/settings.py, src/shared/config.py);
-       the credentials come from Secrets (moe.envFrom). */ -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

@@ -1,17 +1,5 @@
-"""
-moe_router/registry.py -- the model catalog, from one YAML file (format: registry.example.yaml).
-
-    registry = load_registry("registry.yaml")     # RegistryError with every problem found
-    model, reason = registry.select("coding", "high", up={"coder", "general"})
-
-A model may serve several categories; for each category + complexity tier there is at most one
-enabled model (a model with no `tier` serves both tiers). Selection, as in the thesis router:
-  1. enabled models of the category that are up
-  2. the one on the predicted tier                       -> "match"
-  3. none on that tier: another one of the category      -> "other-level"
-  4. none in the category                                -> default_model, "fallback:no-model"
-     the category's models are all down                  -> default_model, "fallback:unavailable"
-"""
+"""The model catalog from one YAML file (format: registry.example.yaml): at most one enabled model per
+category + complexity tier; selection falls back to another model of the category, then to default_model."""
 from __future__ import annotations
 
 import hashlib
@@ -35,14 +23,12 @@ class RegistryError(ValueError):
         super().__init__("invalid registry:\n  " + "\n  ".join(errors))
 
 
-# ------------------------------------------------------------------ the file
 class _Strict(BaseModel):
     # a misspelled key is an error, not a silently ignored field
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class Defaults(_Strict):
-    """Applied to every model that doesn't set the field."""
     url: str | None = None
     api_key_env: str | None = None
     context_window: int = Field(DEFAULT_CONTEXT_WINDOW, gt=0)
@@ -71,15 +57,14 @@ class _File(_Strict):
     models: list[_Entry] = Field(min_length=1)
 
 
-# ------------------------------------------------------------------ resolved
 @dataclass(frozen=True)
 class Model:
-    name: str                       # what clients see and send
+    name: str
     url: str                        # OpenAI-compatible base URL, e.g. http://host:8000/v1
     categories: tuple[str, ...] = ()
     tier: str | None = None         # None = both tiers
     enabled: bool = True
-    served_name: str | None = None  # the name at the upstream; None = discovered
+    served_name: str | None = None  # None = discovered by the health check
     api_key_env: str | None = None
     context_window: int | None = None   # None = discovered (vLLM max_model_len), else the default
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
@@ -98,7 +83,7 @@ class Registry:
     models: tuple[Model, ...]
     default_model: str
     defaults: Defaults
-    digest: str = ""                # of the file's bytes: what the watcher compares
+    digest: str = ""                # sha256 of the file's bytes: what the reload watcher compares
     warnings: tuple[str, ...] = ()
 
     def get(self, name: str) -> Model | None:
@@ -113,7 +98,7 @@ class Registry:
         return self.get(self.default_model)
 
     def select(self, category: str, level: str, up: set[str] | None = None) -> tuple[Model, str]:
-        """-> (model, reason). `up`: the names of the models that answer (None = all)."""
+        """-> (model, reason). `up`: names of the models that answer (None = all)."""
         in_category = [m for m in self.enabled if m.serves(category)]
         usable = [m for m in in_category if up is None or m.name in up]
         for m in usable:
@@ -124,7 +109,7 @@ class Registry:
         return self.default, ("fallback:unavailable" if in_category else "fallback:no-model")
 
     def routing_table(self, up: set[str] | None = None) -> dict[str, dict[str, tuple[str, str]]]:
-        """{category: {level: (model name, reason)}}"""
+        """-> {category: {level: (model name, reason)}}"""
         table: dict[str, dict[str, tuple[str, str]]] = {}
         for c in CATEGORIES:
             for lv in LEVELS:
@@ -133,7 +118,6 @@ class Registry:
         return table
 
     def describe(self, up: set[str] | None = None) -> list[str]:
-        """The routing table as text lines, for logs and `registry check`."""
         rows = [[c] + [name if reason == "match" else f"{name} ({reason})" for name, reason in row.values()]
                 for c, row in self.routing_table(up).items()]
         rows.insert(0, ["category", *LEVELS])
@@ -144,7 +128,6 @@ class Registry:
         return lines
 
 
-# ------------------------------------------------------------------ loading
 def _format_validation(e: ValidationError) -> list[str]:
     out = []
     for err in e.errors():

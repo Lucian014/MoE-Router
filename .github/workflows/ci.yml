@@ -120,13 +120,14 @@ jobs:
         run: helm lint charts/moe-router -f charts/moe-router/ci/ci-values.yaml
       - name: render and validate (kubeconform)
         run: |
-          base="--set memory.embedding.url=http://emb/v1"
+          # the chart has no models of its own: the catalog comes from ci-values.yaml
+          base="-f charts/moe-router/ci/ci-values.yaml --set memory.embedding.url=http://emb/v1"
           for args in \
             "-f charts/moe-router/ci/ci-values.yaml" \
-            "$base" \
             "$base,auth.mode=keys,memory.indexer.separate=true,replicas=3,route.enabled=true,ingress.enabled=true,ingress.host=moe.example" \
             "$base,postgresql.enabled=false,postgresql.external.host=db,postgresql.auth.password=x,networkPolicy.enabled=false" \
-            "--set auth.mode=none,memory.enabled=false,classifiers.existingClaim=ckpt,secretEnv.values.MODELS_API_KEY=x"
+            "$base,registry.default_model=coder" \
+            "$base,auth.mode=none,memory.enabled=false,classifiers.existingClaim=ckpt,secretEnv.values.MODELS_API_KEY=x"
           do
             echo "::group::helm template $args"
             # $args unquoted on purpose: it splits into separate helm arguments.
@@ -137,7 +138,8 @@ jobs:
           done
       - name: invalid settings are refused
         run: |
-          for args in "--set memory.embedding.url=" "--set auth.mode=none" "--set registry.models=null"; do
+          for args in "--set memory.embedding.url=" "--set auth.mode=none" "--set registry.models=null" \
+                      "--set registry.default_model=" "--set registry.default_model=not-a-model"; do
             if helm template moe charts/moe-router -f charts/moe-router/ci/ci-values.yaml $args >/dev/null 2>&1; then
               echo "::error::helm template accepted $args"; exit 1
             fi

@@ -22,18 +22,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from database.base import Base
 from shared.config import EMBEDDING_DIM
 
-CHUNK_SOURCES = ("prompt", "response")
-CHUNK_KINDS = ("prose", "code", "log", "math", "list", "table")
-
 
 class Chunk(Base):
-    """A retrieval unit of a turn, written by the memory service (docs/rag-planv2.md, 3 and 4.3).
-
-    Every representation lives on the same row, so all RAG variants are evaluated on the same
-    chunks: `embedding` / `terms` (V1, V2) are always set, `context` / `terms_ctx` /
-    `embedding_ctx` (V3+) stay NULL until a chunk is contextualized. `content` never includes
-    the turn header; the header only goes into the text that `embedding` and `terms` are
-    computed from."""
+    """A retrieval unit of a turn, written by the indexer. `content` never includes the turn header;
+    `embedding` and `terms` are computed from header + content."""
 
     __tablename__ = "chunks"
     __table_args__ = (
@@ -63,18 +55,11 @@ class Chunk(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     tokens: Mapped[int] = mapped_column(Integer, nullable=False)
 
-    # V1 / V2: from "Întrebare: {header} | {content}"
     terms: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIM), nullable=False)
 
-    # V3+: from "{context}\n{content}", NULL until contextualized
-    context: Mapped[str | None] = mapped_column(Text, nullable=True)
-    terms_ctx: Mapped[list[str] | None] = mapped_column(ARRAY(Text), nullable=True)
-    embedding_ctx: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
-
-    # provenance: rows produced by another model or chunker version are not mixed
+    # rows from another embedding model or chunker version are never mixed
     embedding_model: Mapped[str] = mapped_column(String(128), nullable=False)
-    context_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     chunker_version: Mapped[str] = mapped_column(String(32), nullable=False)
 
     created_at: Mapped[datetime.datetime] = mapped_column(
