@@ -89,8 +89,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=docker,dest=${{ runner.temp }}/image.tar
-          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}
-          cache-to: type=gha,mode=max,scope=${{ env.IMAGE_NAME }}
+          # no GHA build cache: the ~2.8 GB image never hit it (evicted / not shared PR <-> main)
+          # and writing it cost ~4 min per run
       - name: publish (pushes only)
         if: github.event_name != 'pull_request'
         run: |
