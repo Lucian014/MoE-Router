@@ -91,10 +91,6 @@ class Session:
     turns: list[Turn]
     questions: list[Question]
 
-    @property
-    def next_turn(self) -> int:
-        return len(self.turns) + 1
-
 
 def _golds(items) -> list[Gold]:
     return [Gold(int(g["turn"]), str(g["quote"])) for g in items or []]

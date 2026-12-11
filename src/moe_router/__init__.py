@@ -1,1 +1,1 @@
-"""MoE Router: picks the model for a request (classifiers + a YAML registry). See README.md."""
+"""MoE Router: an OpenAI-compatible router that picks a model per request (classifiers + a YAML registry)."""

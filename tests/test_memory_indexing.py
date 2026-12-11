@@ -10,7 +10,7 @@ import pytest
 from shared.memory import chunking
 from shared.memory.analyzer import analyze, strip_diacritics, version
 from shared.memory.chunking import chunk_text, chunk_turn, content_hash, embedding_input
-from shared.memory.embedding import OllamaEmbeddingClient, OpenAIEmbeddingClient
+from shared.memory.embedding import OpenAIEmbeddingClient
 from shared.memory.header import build_dense_query, extract_question, select_sentences, tail_tokens
 from shared.memory.segment import Segment, segment
 from shared.memory.splitters import SPLITTERS
@@ -331,34 +331,6 @@ def test_index_version_has_the_chunker_and_the_analyzer():
 
 
 # ------------------------------------------------------------------ embedding client
-def test_ollama_embedding_client_batches_and_checks_the_count():
-    seen = []
-
-    def handler(request):
-        body = json.loads(request.content)
-        seen.append(body)
-        return httpx.Response(200, json={"embeddings": [[0.1, 0.2]] * len(body["input"])})
-
-    client = OllamaEmbeddingClient("http://ollama:11434", transport=httpx.MockTransport(handler))
-    assert asyncio.run(client.embed(["a", "b"])) == [[0.1, 0.2], [0.1, 0.2]]
-    assert seen == [{"model": "bge-m3", "input": ["a", "b"], "truncate": False}]
-    assert asyncio.run(client.embed([])) == []
-
-    broken = OllamaEmbeddingClient("http://o", transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, json={"embeddings": [[0.1]]})))
-    with pytest.raises(RuntimeError, match="asked for 2"):
-        asyncio.run(broken.embed(["a", "b"]))
-
-
-def test_embedding_health_needs_the_model_pulled():
-    def tags(models):
-        return httpx.MockTransport(lambda request: httpx.Response(200, json={"models": [{"name": m} for m in models]}))
-
-    asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["bge-m3:latest"])).health())
-    with pytest.raises(RuntimeError, match="not pulled"):
-        asyncio.run(OllamaEmbeddingClient("http://o", "bge-m3", transport=tags(["gemma3:1b"])).health())
-
-
 def test_openai_embeddings_come_back_in_input_order_with_the_key():
     seen = []
 

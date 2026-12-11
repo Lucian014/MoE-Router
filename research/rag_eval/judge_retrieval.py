@@ -49,8 +49,8 @@ sys.path.insert(0, str(HERE))
 from dataset import DATA_DIR, Question, check, load_dataset
 from harness import (CACHE_DIR, CachedEmbedder, Config, IndexedChunk, IndexedSession, corpus_stats,
                      index_sessions, main_configs, query_vectors, retrieve)
+from ollama_embedding import OllamaEmbeddingClient
 from shared.config import DEFAULT_EMBEDDING_MODEL, RetrievalSettings
-from shared.memory.embedding import OllamaEmbeddingClient
 
 # ------------------------------------------------------------------ the judge: fill these in
 ENV_FILE = HERE / ".env"         # git-ignored; copy .env.example and fill it in

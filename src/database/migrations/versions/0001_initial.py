@@ -1,23 +1,10 @@
-"""initial schema: users and API keys, conversations with memory, the indexing queue
+"""initial schema: users, api_keys, sessions, turns, chunks (pgvector) and the index_jobs queue
 
 Revision ID: 0001
 Revises:
 Create Date: 2026-12-08
 
-One migration for the whole schema of the portable router (the queue-based version's history,
-with its `models` table, stays at the tag `licenta-v1`).
-
-  extension vector   needs the pgvector/pgvector:pg16 image (or pgvector installed on the server)
-  users              one row per person; identified by an API key
-  api_keys           SHA-256 of each key, never the key
-  sessions           one row per conversation of a user, with the effective routing state
-  turns              one row per prompt + answer, written before the answer ends
-  chunks             retrieval units of a turn (pgvector embedding + BM25 terms), by the indexer
-  index_jobs         turns still to index: the indexer's queue (FOR UPDATE SKIP LOCKED)
-
-Written by hand: autogenerate does not emit CREATE EXTENSION and gets vector(1024) wrong.
-The unique constraints on turns (session_id, turn) and chunks (session_id, turn, ord) also serve
-the "last N turns" and "chunks of the session" lookups, so those need no separate index.
+Hand-written: autogenerate emits no CREATE EXTENSION and gets vector(1024) wrong. Needs pgvector on the server.
 """
 from typing import Sequence, Union
 
@@ -83,6 +70,7 @@ def upgrade() -> None:
     # a user's conversations, most recent first
     op.create_index("ix_sessions_user_activity", "sessions", ["user_id", "last_activity_at"])
 
+    # ux_turns_session_turn / ux_chunks_session_turn_ord also serve the per-session lookups: no extra index
     op.create_table(
         "turns",
         sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
@@ -124,11 +112,7 @@ def upgrade() -> None:
         sa.Column("tokens", sa.Integer(), nullable=False),
         sa.Column("terms", postgresql.ARRAY(sa.Text()), nullable=False),
         sa.Column("embedding", Vector(EMBEDDING_DIM), nullable=False),
-        sa.Column("context", sa.Text(), nullable=True),
-        sa.Column("terms_ctx", postgresql.ARRAY(sa.Text()), nullable=True),
-        sa.Column("embedding_ctx", Vector(EMBEDDING_DIM), nullable=True),
         sa.Column("embedding_model", sa.String(length=128), nullable=False),
-        sa.Column("context_model", sa.String(length=128), nullable=True),
         sa.Column("chunker_version", sa.String(length=32), nullable=False),
         *_timestamps("created_at"),
         sa.ForeignKeyConstraint(["turn_id"], ["turns.id"], ondelete="CASCADE", name="fk_chunks_turn"),
@@ -139,8 +123,7 @@ def upgrade() -> None:
         sa.CheckConstraint("ord >= 0", name="ck_chunks_ord"),
         sa.CheckConstraint("tokens > 0", name="ck_chunks_tokens"),
     )
-    # the foreign key alone is not indexed: needed by the ON DELETE CASCADE from turns
-    # and by the reindex query ("turns without chunks")
+    # for the ON DELETE CASCADE from turns and the reindex query (turns without chunks)
     op.create_index("ix_chunks_turn_id", "chunks", ["turn_id"])
 
     op.create_table(

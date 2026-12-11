@@ -10,10 +10,12 @@ Does the information a question needs reach the model? Measured per RAG variant 
 | `harness.py` | offline: the same `shared/memory` code, cosine in Python instead of pgvector |
 | `run.py` | runs the harness (variants x top-k x model profiles, `--ablations`) |
 | `judge_retrieval.py` | an LLM judge (GLM, `.env`) grades every retrieved chunk 0/1/2: noise in the top-k, gold check |
+| `threshold_eval.py` | the relevance thresholds (`RAG_GATE_SIMILARITY`, `RAG_MIN_SIMILARITY`) on prompts unrelated to the conversation |
+| `ollama_embedding.py` | the embedding client of these scripts: Ollama's own `/api/embed` |
 | `report.py` | `results/<run>/report.md` from `results.jsonl` |
 
 ```bash
-kubectl -n moe-router port-forward svc/moe-ollama 11434:11434 &   # the embedding model
+ollama pull bge-m3                    # the embedding model, from a local Ollama (--embedding-host)
 python research/rag_eval/run.py
 ```
 

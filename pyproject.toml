@@ -19,4 +19,4 @@ ignore = ["E501"]
 "research/**" = ["E402", "E741", "I001"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["moe_router", "shared", "database", "router", "memory"]
+known-first-party = ["moe_router", "shared", "database", "router"]

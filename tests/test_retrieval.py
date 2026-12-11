@@ -40,10 +40,9 @@ def ids(ranked):
 
 # ------------------------------------------------------------------ presets
 def test_presets():
-    assert [p for p in PRESETS] == ["V0", "V1", "V2", "V3", "V4", "V5"]
+    assert [p for p in PRESETS] == ["V0", "V1", "V2"]
     assert not PRESETS["V0"].retrieves
     assert (V1.dense, V1.bm25, V2.dense, V2.bm25) == (True, False, True, True)
-    assert [p.name for p in PRESETS.values() if p.online] == ["V0", "V1", "V2"]
     with pytest.raises(ValueError, match="unknown RAG variant"):
         get_preset("V9")
 

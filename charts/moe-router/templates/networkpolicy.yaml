@@ -1,6 +1,5 @@
-{{- /* Who may connect to what. The router: only `networkPolicy.from` (the gateway, OpenShift's
-       router) and the release's own pods. The chart's Postgres: only the router and the indexer.
-       Connections the pods open themselves (models, embeddings, Hugging Face) are not limited. */ -}}
+{{- /* Router: only networkPolicy.from (with auth.mode trusted, the gateway) and the release's pods.
+       Postgres: only the router and the indexer. Egress is not limited. */ -}}
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

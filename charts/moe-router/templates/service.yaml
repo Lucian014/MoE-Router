@@ -16,7 +16,6 @@ spec:
 {{- with .Values.route }}
 {{- if .enabled }}
 ---
-# OpenShift Route: https://<host>/v1/... -> the router
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:

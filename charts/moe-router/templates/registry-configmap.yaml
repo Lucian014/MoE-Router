@@ -1,5 +1,5 @@
-{{- /* The model catalog (values.registry). Mounted as a directory, not with subPath: so the
-       kubelet updates the file in the running pods and the router re-reads it, no restart. */ -}}
+{{- /* Mounted as a directory, not with subPath, so the kubelet updates the file in running pods
+       and the router re-reads it without a restart. */ -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

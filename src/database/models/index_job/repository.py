@@ -19,13 +19,13 @@ class QueueCounts:
 
 
 class IndexJobRepository:
-    """Data access for `index_jobs`. Only flushes; get_session() owns the transaction."""
+    """Only flushes; get_session() owns the transaction."""
 
     def __init__(self, session: AsyncSession):
         self._session = session
 
     async def enqueue(self, turn_ids: Sequence[int]) -> None:
-        """Adds the turns to the queue; one already there starts over (attempts 0, due now)."""
+        """A turn already queued starts over (attempts 0, due now)."""
         if not turn_ids:
             return
         stmt = insert(IndexJob).values([{"turn_id": t} for t in turn_ids])
@@ -36,8 +36,8 @@ class IndexJobRepository:
         await self._session.execute(stmt)
 
     async def claim(self, lease_seconds: float, max_attempts: int) -> tuple[int, int] | None:
-        """Takes the job due longest ago: (turn_id, attempt number), or None when none is due.
-        The job is hidden for `lease_seconds`; done() or failed() ends it sooner."""
+        """The job due longest ago as (turn_id, attempt number), or None. Hidden for `lease_seconds`
+        unless done() or failed() ends the lease sooner."""
         due = (
             select(IndexJob.turn_id)
             .where(IndexJob.run_after <= func.now(), IndexJob.attempts < max_attempts)

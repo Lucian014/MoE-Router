@@ -8,9 +8,8 @@ from database.base import Base
 
 
 class User(Base):
-    """Someone who calls the router. Identified by an API key (api_keys); owns conversations.
-    No password, no profile: the company's identity system stays the source of truth, the
-    router only needs a stable id per person."""
+    """A caller, identified by API key. No password or profile: the company's identity system stays the
+    source of truth."""
 
     __tablename__ = "users"
 

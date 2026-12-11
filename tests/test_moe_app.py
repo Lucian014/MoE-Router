@@ -81,16 +81,16 @@ def make_client(registry_file, classifier=None, served=SERVED):
 
 # ------------------------------------------------------------------ health.py
 def test_status_resolves_the_served_name_and_context():
-    up = status_of(Model("general", "http://g/v1"), SERVED["http://general:8000/v1"], 0)
+    up = status_of(Model("general", "http://g/v1"), SERVED["http://general:8000/v1"])
     assert (up.up, up.served_name, up.context_window) == (True, "meta/Llama-8B", 32768)
-    by_name = status_of(Model("coder", "http://c/v1"), SERVED["http://coder:8000/v1"], 0)
+    by_name = status_of(Model("coder", "http://c/v1"), SERVED["http://coder:8000/v1"])
     assert (by_name.up, by_name.served_name, by_name.context_window) == (True, "coder", None)
-    explicit = status_of(Model("x", "http://c/v1", served_name="Qwen/Coder-1.5B"), SERVED["http://coder:8000/v1"], 0)
+    explicit = status_of(Model("x", "http://c/v1", served_name="Qwen/Coder-1.5B"), SERVED["http://coder:8000/v1"])
     assert (explicit.up, explicit.context_window) == (True, 16384)
 
 
 def test_status_down_when_the_server_serves_several_others():
-    s = status_of(Model("missing", "http://c/v1"), SERVED["http://coder:8000/v1"], 0)
+    s = status_of(Model("missing", "http://c/v1"), SERVED["http://coder:8000/v1"])
     assert not s.up and "served_name" in s.error
 
 

@@ -181,7 +181,7 @@ memory's knobs keep theirs (`shared/config.py`: `POSTGRES_*`, `EMBEDDING_*`, `RA
 | `app.py` | the HTTP API, routing, fallback; registry reload and checks in the background |
 | `auth.py` | API keys: format, hash, the cached lookup |
 | `conversations.py` | `/v1/conversations`: claim, routing on the conversation, retrieval, context, storing the turn |
-| `indexing.py` | the indexer on the `index_jobs` queue; `--reindex` |
+| `indexing.py` | the indexer: `index_turn` (one stored turn -> chunks, idempotent) and the `index_jobs` queue around it; `--reindex` |
 | `errors.py` | errors in OpenAI's format |
 | `cli.py` | `serve`, `registry check`, `db`, `keys`, `users`, `index` |
 

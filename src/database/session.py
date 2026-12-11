@@ -7,8 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from shared.config import get_postgres_settings
 
 
-# The engine is created on first use, not at import: importing `database` must not
-# require POSTGRES_* to be set (the router runs without a database when memory is off).
+# created on first use: importing `database` must not need POSTGRES_* (no database when memory is off)
 @lru_cache
 def get_engine() -> AsyncEngine:
     return create_async_engine(
@@ -29,16 +28,7 @@ def _session_factory() -> async_sessionmaker[AsyncSession]:
 
 @asynccontextmanager
 async def get_session() -> AsyncIterator[AsyncSession]:
-    """
-    Usage:
-        async with get_session() as session:
-            repo = TurnRepository(session)
-            ...
-
-    Commits on clean exit, rolls back on exception, always closes.
-    Shared by every table's repository — none of them open their own
-    engine or session factory.
-    """
+    """Commits on clean exit, rolls back on exception, always closes."""
     session = _session_factory()()
     try:
         yield session
@@ -51,6 +41,5 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
 
 async def dispose_engine() -> None:
-    """Call on service shutdown to close the connection pool cleanly."""
     if get_engine.cache_info().currsize:
         await get_engine().dispose()

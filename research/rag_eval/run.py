@@ -24,10 +24,10 @@ sys.path.insert(0, str(HERE))
 
 from dataset import DATA_DIR, check, load_dataset
 from harness import CachedEmbedder, ModelProfile, ablation_configs, evaluate, index_sessions, main_configs
+from ollama_embedding import OllamaEmbeddingClient
 from report import write_report
 from shared.config import DEFAULT_EMBEDDING_MODEL
 from shared.memory.chunking import index_version
-from shared.memory.embedding import OllamaEmbeddingClient
 
 
 def parse_model(spec: str) -> ModelProfile:

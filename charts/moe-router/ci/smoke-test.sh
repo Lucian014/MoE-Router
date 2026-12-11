@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-#
-# smoke-test.sh -- check that an installed moe-router release works, up to the model servers.
-#
-#   charts/moe-router/ci/smoke-test.sh <namespace> [release]
-#
-# Needs the release installed with auth.mode trusted and memory on (ci/ci-values.yaml): the router
-# pod ready (schema migrated, classifiers loaded), then over HTTP: keys, the
-# routing decision of a prompt, conversations and their owners. Sends nothing to a model.
-# Used by CI (.github/workflows/ci.yml, job `chart-install`); works on any cluster. Prints
-# diagnostics and exits non-zero on the first failure.
+# Usage: smoke-test.sh <namespace> [release]. Checks an installed release (ci/ci-values.yaml: auth
+# trusted, memory on) up to the model servers; sends nothing to a model. Used by CI.
 set -euo pipefail
 
 NS="${1:?usage: smoke-test.sh <namespace> [release]}"

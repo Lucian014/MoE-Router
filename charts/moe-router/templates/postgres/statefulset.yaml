@@ -20,8 +20,7 @@ spec:
         app.kubernetes.io/component: postgres
     spec:
       {{- include "moe.imagePullSecrets" . | nindent 6 }}
-      {{- /* no securityContext: the image starts as root and drops to `postgres` itself; under
-             OpenShift's restricted SCC it runs as the assigned UID instead, which it supports */}}
+      {{- /* no securityContext: the image drops root itself, and runs as OpenShift's assigned UID */}}
       containers:
         - name: postgres
           image: {{ $pg.image.repository }}:{{ $pg.image.tag }}

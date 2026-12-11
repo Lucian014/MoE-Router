@@ -142,8 +142,7 @@ def test_recent_turns_come_back_oldest_first(sid):
             turns = TurnRepository(s)
             recent = await turns.list_recent(sid, limit=2)
             assert [t.turn for t in recent] == [2, 3]
-            assert await turns.last_turn_number(sid) == 3
-            assert await turns.last_turn_number(uuid.uuid4()) == 0      # unknown session = empty
+            assert await turns.list_recent(uuid.uuid4(), limit=2) == []   # unknown session = empty
     run(go())
 
 
@@ -301,7 +300,7 @@ def test_duplicate_turn_number_raises_without_breaking_the_transaction(sid):
             turns = TurnRepository(s)
             with pytest.raises(TurnAlreadyExistsError):
                 await turns.create(sid, 1, "again", "again")
-            assert await turns.last_turn_number(sid) == 1                # session still usable
+            assert [t.turn for t in await turns.list_recent(sid, 5)] == [1]   # session still usable
     run(go())
 
 
@@ -360,23 +359,6 @@ def test_candidates_carry_distance_and_skip_newer_turns(sid):
     run(go())
 
 
-def test_contextual_candidates_only_include_contextualized_chunks(sid):
-    async def go():
-        (t1,) = await add_turns(sid, 1)
-        async with db() as s:
-            await ChunkRepository(s).insert_many([chunk_row(sid, t1, 1, 0, onehot(0)),
-                                                  chunk_row(sid, t1, 1, 1, onehot(1))])
-        async with db() as s:
-            chunks = ChunkRepository(s)
-            first = (await chunks.list_for_turn(t1))[0]
-            await chunks.set_context(first.id, "context", ["ctx"], onehot(5), "qwen2.5:3b")
-        async with db() as s:
-            got = await ChunkRepository(s).list_candidates(sid, 2, onehot(5), contextual=True)
-            assert [(c.ord, c.terms) for c in got] == [(0, ["ctx"])]
-            assert got[0].distance == pytest.approx(0.0)
-    run(go())
-
-
 def test_check_constraints_reject_bad_chunks(sid):
     async def go():
         (t1,) = await add_turns(sid, 1)
@@ -396,7 +378,7 @@ def test_turns_to_index(sid):
                 chunk_row(sid, t3, 3, 0, onehot(0), chunker_version="0"),             # old chunker
             ])
         async with db() as s:
-            pending = {t.id for t in await TurnRepository(s).list_to_index("1", "bge-m3", limit=10_000)}
+            pending = {t.id for t in await TurnRepository(s).list_to_index("1", "bge-m3")}
             assert {t1, t3} <= pending and t2 not in pending
     run(go())
 
@@ -449,7 +431,7 @@ ANSWER = ("Folosește passlib cu bcrypt.\n\n```python\nfrom passlib.context impo
 
 
 def test_indexer_writes_chunks_once_and_reindexes_on_new_rules(sid, app_db):
-    from memory.indexer import index_turn
+    from moe_router.indexing import index_turn
 
     async def go():
         try:
@@ -480,7 +462,7 @@ def test_indexer_writes_chunks_once_and_reindexes_on_new_rules(sid, app_db):
 
 
 def test_indexer_recomputes_only_the_terms_when_only_the_analyzer_changed(sid, app_db):
-    from memory.indexer import index_turn
+    from moe_router.indexing import index_turn
     from shared.memory.chunking import CHUNKER_VERSION, index_version
 
     embedder = FakeEmbedder()

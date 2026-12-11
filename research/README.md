@@ -8,7 +8,7 @@ every image build (`.dockerignore`). The tools import the product code from `src
 | `laya/` | building the classifier datasets, training and evaluating the Laya classifiers (git-ignored, local only) | retraining the classifiers, new categories |
 | `resources/` | raw prompt datasets (git-ignored, local only) | |
 | `classifier_eval/long_prompts.py` | the classifiers on long prompts (document + request at the start / end), input strategies x windows; `--catalog registry.yaml` adds the routed model | after changing `classifier_input.py` or a checkpoint |
-| `rag_eval/` | RAG evaluation: dataset, offline harness, cluster run, LLM judges, reports. See `rag_eval/README.md` | after changing chunking / retrieval / assembly |
+| `rag_eval/` | RAG evaluation: dataset, offline harness, relevance thresholds, LLM judge, reports. See `rag_eval/README.md` | after changing chunking / retrieval / assembly |
 | `tests/` | tests of these tools (run with the rest: `pytest`) | |
 
 Results go to `*/results/<timestamp>/` (git-ignored).

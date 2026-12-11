@@ -28,9 +28,9 @@ sys.path.insert(0, str(HERE))
 from dataset import DATA_DIR, check, load_dataset
 from harness import (CachedEmbedder, ModelProfile, _unit, assemble, config_name, corpus_stats, cosine_distance,
                      dense_query_text, index_sessions, parse_config_name, query_vectors, recent_turn_texts, retrieve)
+from ollama_embedding import OllamaEmbeddingClient
 from shared.config import DEFAULT_EMBEDDING_MODEL, RetrievalSettings
 from shared.memory.assembly import Budget, Fragment, build_messages
-from shared.memory.embedding import OllamaEmbeddingClient
 from shared.prompts import SYSTEM_PROMPT
 
 DATASETS = [DATA_DIR, DATA_DIR.parent / "multihop", DATA_DIR.parent / "production"]
@@ -43,7 +43,7 @@ def best_similarity(s, vector) -> float:
     return max(1.0 - cosine_distance(vector, c.vector_by["header"]) for c in s.chunks)
 
 
-def negative_context(s, prompt, cfg, m, settings, turn_texts, by_id, pool) -> tuple[int, int]:
+def negative_context(prompt, cfg, m, settings, turn_texts, by_id, pool) -> tuple[int, int]:
     """(fragments, excerpt tokens) the router would send for a request with no gold."""
     fragments = [Fragment(c.id, c.turn, c.ord, c.content, c.header, c.header_from_answer)
                  for c in (by_id[i] for i in pool)]
@@ -128,7 +128,7 @@ async def run(args) -> Path:
                 for n, v in zip(negatives, neg_vecs):
                     pseudo = type("Q", (), {"prompt": n["prompt"]})
                     pool = retrieve(s, pseudo, cfg, settings, v, corpus)
-                    f, t = negative_context(s, n["prompt"], cfg, WINDOWS[0], settings, turn_texts, by_id, pool)
+                    f, t = negative_context(n["prompt"], cfg, WINDOWS[0], settings, turn_texts, by_id, pool)
                     clean[n["kind"]].append(f == 0)
                     frags.append(f)
                     toks.append(t)

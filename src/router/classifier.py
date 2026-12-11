@@ -1,25 +1,5 @@
-"""
-router/classifier.py -- the router's two INDEPENDENT Laya classifiers behind one interface.
-
-    load_classifiers()                        once, at router start-up
-    predict_domain(prompt)     -> DomainPrediction       (8 categories, all probabilities)
-    predict_complexity(prompt) -> ComplexityPrediction   (low / high, score = P(high))
-
-The router talks to these functions, never to Laya directly (CLAUDE.md: classifiers are
-interchangeable). The question text lives in domain_schema.py / complexity_schema.py and must be
-byte-identical to the one used in training -- copy those files from research/laya/, never edit them here.
-
-Settings (shared/config.py, ClassifierSettings), read when load_classifiers() runs:
-  DOMAIN_CHECKPOINT      local folder or HF repo  (default: the first of <CHECKPOINT_DIR>/<name>,
-  COMPLEXITY_CHECKPOINT                             router/checkpoints/<name> that exists, else the
-                                                    HF repo; names: DOMAIN_ / COMPLEXITY_CHECKPOINT_NAME)
-  CLASSIFIER_DEVICE      cpu | cuda               (default: cpu)
-  COMPLEXITY_THRESHOLD   "high" when P(high) >= this (default 0.5; 0.3-0.6 give the same routing)
-  CLASSIFIER_INPUT       edges | raw: what a classifier is given when the prompt is longer than it
-                         reads (default edges: the request + the start of the document;
-                         classifier_input.py)
-  The weights: in the image (Dockerfile), locally src/router/checkpoints (download_checkpoints.py)
-"""
+"""The two Laya classifiers (domain, complexity) behind one interface; loaded once at start-up.
+domain_schema.py / complexity_schema.py must stay byte-identical to research/laya/ (the training copies)."""
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +16,7 @@ _HERE = Path(__file__).resolve().parent
 
 
 def _checkpoint(explicit: str | None, checkpoint_dir: str | None, name: str) -> str:
-    """The explicit path / repo, else the first local copy (the pod's volume, then
-    src/router/checkpoints/), else the HF repo."""
+    """The explicit path/repo, else the first local copy (CHECKPOINT_DIR, then router/checkpoints/), else HF."""
     if explicit:
         return explicit
     for base in (checkpoint_dir, _HERE / "checkpoints"):
@@ -53,8 +32,8 @@ LEVELS = list(complexity_schema.LABELS)
 @dataclass
 class DomainPrediction:
     category: str
-    confidence: float        # its probability (logged only: NOT used for routing)
-    probabilities: dict      # {category: probability} for all 8 categories
+    confidence: float        # logged only, not used for routing
+    probabilities: dict      # {category: probability}, every category
     input: str = "full"      # full | edges | cut (classifier_input.classifier_text)
 
 
@@ -76,8 +55,7 @@ class _LayaClassifier:
 
     @property
     def budget(self) -> int:
-        """Prompt tokens the classifier reads: its window minus the question and options (the
-        state budget Laya itself uses for long inputs)."""
+        """Prompt tokens read: the window minus the question and options (Laya's own budget)."""
         cfg = self.agent.cfg
         return max(64, cfg.get("max_len", 512) - cfg.get("head_max_len", 256) - 8)
 
@@ -91,7 +69,7 @@ class _LayaClassifier:
 
 _DOMAIN: _LayaClassifier | None = None
 _COMPLEXITY: _LayaClassifier | None = None
-_COMPLEXITY_THRESHOLD: float | None = None      # COMPLEXITY_THRESHOLD, set by load_classifiers()
+_COMPLEXITY_THRESHOLD: float | None = None
 
 
 def load_classifiers() -> None:

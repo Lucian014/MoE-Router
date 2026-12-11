@@ -1,30 +1,6 @@
-"""
-moe_router/conversations.py -- /v1/conversations: conversations the router remembers (MOE_ROUTER_MEMORY).
-
-    POST   /v1/conversations                 {"title"?}                  -> the new conversation
-    GET    /v1/conversations                 ?limit=20&after=<id>        -> the user's, most recently active first
-    GET    /v1/conversations/{id}            ?limit=50                   -> the conversation + its last turns
-    DELETE /v1/conversations/{id}                                        -> with its turns and memory
-    POST   /v1/conversations/{id}/messages   {"content", "model"?, "stream"?, + any chat-completions
-                                              parameter: temperature, max_tokens, ...}
-                                             -> the model's answer, exactly as /v1/chat/completions
-
-The client sends only the new message; the history comes from the router (docs/rag-planv2.md):
-
-    claim the conversation (one request at a time: else 409)
-    -> its routing state + last RAG_RECENT_TURNS_MAX turns
-    -> routing (model "auto": a short or ambiguous follow-up keeps the conversation's category,
-       router/session_routing.py) and, at the same time, retrieval over its indexed turns
-    -> the context, in the chosen model's budget: recent turns whole + retrieved excerpts
-    -> the model (fallback to default_model as in /v1/chat/completions; the context is rebuilt
-       for that model's budget)
-    -> the turn stored, with an index job, BEFORE the answer ends (a stream's final
-       `data: [DONE]` is held back until then), so the next message always sees it
-
-A conversation belongs to the user of the API key that created it; another user's id is answered
-as if it didn't exist. Without the embedding model (or before a turn is indexed) the conversation
-still works, from the recent turns only.
-"""
+"""/v1/conversations (MOE_ROUTER_MEMORY): the client sends only the new message; the router rebuilds the context
+(recent turns + retrieved excerpts) and stores the turn before the answer ends, so the next message sees it.
+A conversation is visible only to its owner and answers one message at a time (else 409)."""
 from __future__ import annotations
 
 import asyncio
@@ -66,18 +42,16 @@ from shared.prompts import SYSTEM_PROMPT
 
 log = logging.getLogger("moe_router.conversations")
 
-# body fields of a message that are the router's, not the model's
-CONTROL_FIELDS = {"content", "model", "messages"}      # `stream` goes on: the server must stream too
+# message fields the router consumes; `stream` is passed on: the server must stream too
+CONTROL_FIELDS = {"content", "model", "messages"}
 TITLE_MAX_CHARS = 80
 
 
-# ------------------------------------------------------------------ small helpers
 _background: set[asyncio.Task] = set()
 
 
 def spawn(coro: Awaitable) -> asyncio.Task:
-    """Run `coro` on its own, outside the request: cleanup that must happen even when the
-    request is cancelled (the client left)."""
+    """Runs `coro` outside the request, so it completes even if the request is cancelled (the client left)."""
     task = asyncio.get_running_loop().create_task(coro)
     _background.add(task)
     task.add_done_callback(_background.discard)
@@ -97,7 +71,7 @@ def routing_rules() -> RoutingRules:
 
 
 def answer_of(body: bytes) -> tuple[str | None, dict]:
-    """The text of a chat.completion's first choice, and its usage."""
+    """(first choice's text, usage) of a chat.completion body; (None, {}) when malformed."""
     try:
         data = json.loads(body)
         content = data["choices"][0]["message"].get("content")
@@ -107,9 +81,8 @@ def answer_of(body: bytes) -> tuple[str | None, dict]:
 
 
 class StreamCapture:
-    """Reads an OpenAI SSE stream as it passes to the client: the text of the first choice, its
-    finish_reason, the usage. The final `data: [DONE]` is held back (feed() doesn't return it),
-    so the turn can be stored before the client sees the end."""
+    """Reads an OpenAI SSE stream as it passes through: first choice's text, finish_reason, usage.
+    feed() holds back the final `data: [DONE]` so the turn can be stored before the client sees the end."""
 
     _EVENT_END = re.compile(rb"\r?\n\r?\n")
 
@@ -139,7 +112,7 @@ class StreamCapture:
         return b"".join(out)
 
     def tail(self) -> bytes:
-        """What is left after the stream ended (an event without its blank line)."""
+        """The last event if the stream ended without its blank line."""
         rest, self._buffer = self._buffer, b""
         return rest if rest.strip() and self._read(rest) else b""
 
@@ -169,7 +142,6 @@ class StreamCapture:
         return True
 
 
-# ------------------------------------------------------------------ the conversation of one request
 @dataclass
 class Retrieved:
     fragments: list[Fragment]
@@ -216,11 +188,10 @@ class Conversations:
         self.router = router
         self.embedder = embedder
         self.notify_indexer = notify_indexer or (lambda: None)
-        self.retrieval = get_retrieval_settings()       # validated here: an error stops the start-up
+        self.retrieval = get_retrieval_settings()       # validated now: a bad setting fails start-up
         self.preset = get_preset(self.retrieval.variant)
         self.rules = routing_rules()
 
-    # ---------------------------------------------------------------- CRUD
     async def create(self, principal: Principal, title: str | None) -> dict:
         async with get_session() as s:
             row = await ChatSessionRepository(s).create(principal.user_id, title)
@@ -250,10 +221,8 @@ class Conversations:
             raise _not_found(session_id)
         return {"id": str(session_id), "object": "conversation.deleted", "deleted": True}
 
-    # ---------------------------------------------------------------- a message
     def lease_seconds(self, registry: Registry) -> float:
-        """How long a request may hold its conversation: the longest a model may take, plus the
-        wait for a slot. Only matters when a router dies mid-answer: the claim then ends by itself."""
+        """How long a request may hold its conversation; matters only if a router dies mid-answer."""
         longest = max((m.timeout_seconds for m in registry.enabled), default=300.0)
         return longest + self.router.settings.queue_timeout_seconds + self.router.settings.connect_timeout_seconds
 
@@ -282,7 +251,7 @@ class Conversations:
             raise ApiError(409, "the conversation is still answering a previous message", code="conversation_busy",
                            headers={"retry-after": "1"})
 
-        handed_over = False         # the stream (or the stored turn) releases the conversation now
+        handed_over = False         # True: the stream (or _store) releases the conversation
         try:
             response, handed_over = await self._answer(ex, reg, requested, body)
             return response
@@ -354,7 +323,7 @@ class Conversations:
 
     async def _respond(self, ex: Exchange, model: Model, context: AssembledContext, reply: Forwarded,
                        headers: dict) -> tuple[Response, bool]:
-        """(the response, whether it took over releasing the conversation)."""
+        """-> (response, whether it took over releasing the conversation)."""
         if reply.stream is None:
             response = Response(reply.body, status_code=reply.status_code, headers=headers)
             if reply.status_code >= 400:
@@ -363,8 +332,7 @@ class Conversations:
             if not answer:
                 log.warning("conversation %s: the answer has no text, turn not stored", ex.session_id)
                 return response, False
-            # stored before the answer is sent; shielded: a client that leaves meanwhile doesn't
-            # cancel it (it releases the conversation either way)
+            # stored before the answer is sent; shielded so a client leaving doesn't cancel it
             await asyncio.shield(spawn(self._store(ex, model, context, answer, usage)))
             return response, True
 
@@ -399,7 +367,6 @@ class Conversations:
         return StreamingResponse(relay(), status_code=reply.status_code, headers=headers,
                                  background=BackgroundTask(cleanup)), True
 
-    # ---------------------------------------------------------------- steps
     async def _load(self, session_id: uuid.UUID) -> tuple[SessionState | None, list[TurnText]]:
         async with get_session() as s:
             row = await ChatSessionRepository(s).get(session_id)
@@ -414,8 +381,8 @@ class Conversations:
             return e
 
     async def retrieve(self, session_id: uuid.UUID, before_turn: int, prompt: str) -> Retrieved:
-        """Query -> candidates (Postgres) -> rank -> the pool's texts. Runs before the model is
-        known: build_messages cuts the pool to top-k once the turns included whole are known."""
+        """Query -> candidates -> rank -> the pool's texts. Runs before the model is known; build_messages
+        later cuts the pool to top-k."""
         cfg, preset = self.retrieval, self.preset
         timings: dict[str, float] = {}
         vector, model = None, None
@@ -429,8 +396,7 @@ class Conversations:
         async with get_session() as s:
             chunks = ChunkRepository(s)
             t = time.perf_counter()
-            candidates = await chunks.list_candidates(session_id, before_turn, vector,
-                                                      contextual=preset.contextual, embedding_model=model)
+            candidates = await chunks.list_candidates(session_id, before_turn, vector, embedding_model=model)
             timings["search_ms"] = _ms(t)
             pool = rank(candidates, query_terms, preset,
                         RankParams(candidates=cfg.candidates, pool=cfg.pool, dedup=cfg.dedup, jaccard=cfg.dedup_jaccard,
@@ -443,17 +409,15 @@ class Conversations:
 
     def _assemble(self, model: Model, reg: Registry, ex: Exchange, body: dict) -> AssembledContext:
         cfg = self.retrieval
-        # the answer's reserve: the client's limit if it set one, else the model's
         reserve = body.get("max_tokens") or body.get("max_completion_tokens") or model.max_output_tokens
         budget = Budget(self.router.monitor.context_window(model, reg), int(reserve), margin=cfg.context_margin,
-                        recent_max_share=cfg.recent_max_share, last_turn_max_share=cfg.last_turn_max_share,
-                        max_context_tokens=cfg.max_context_tokens)
+                        recent_max_share=cfg.recent_max_share, last_turn_max_share=cfg.last_turn_max_share)
         return build_messages(SYSTEM_PROMPT, ex.turns, ex.prompt, budget, fragments=ex.fragments,
                               top_k=cfg.top_k, max_per_turn=cfg.max_chunks_per_turn)
 
     async def _store(self, ex: Exchange, model: Model, context: AssembledContext, answer: str, usage: dict) -> bool:
-        """The turn, the conversation's new state, its index job and the end of the claim: one
-        transaction. On failure the user still has the answer; the turn is missing from the memory."""
+        """Turn, routing state, index job and release of the claim in one transaction. On failure the client
+        still gets the answer; only the memory misses the turn."""
         d = ex.decision
         try:
             async with get_session() as s:
@@ -484,7 +448,7 @@ class Conversations:
         return True
 
     async def _release(self, ex: Exchange) -> None:
-        """Best effort: if it fails, the claim still ends at its lease."""
+        """Best effort: if it fails, the claim still expires at its lease."""
         try:
             async with get_session() as s:
                 await ChatSessionRepository(s).release(ex.session_id, ex.request_id)
@@ -517,7 +481,7 @@ def _conversation_id(raw: str) -> uuid.UUID:
 
 
 def add_routes(app: FastAPI, conversations: Callable[[], Conversations], principal) -> None:
-    """`principal`: the app's dependency that authenticates the request."""
+    """`principal`: the app's auth dependency."""
 
     @app.post("/v1/conversations")
     async def create_conversation(body: NewConversation | None = None, p: Principal = Depends(principal)):

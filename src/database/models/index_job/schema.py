@@ -7,14 +7,9 @@ from database.base import Base
 
 
 class IndexJob(Base):
-    """A stored turn that still has to be indexed (chunks + embeddings). The queue of the indexer,
-    in Postgres instead of a message broker: written in the transaction that stores the turn, so
-    no turn is ever left out, and taken with FOR UPDATE SKIP LOCKED, so any number of indexers
-    can share it (IndexJobRepository.claim).
-
-    A taken job gets `run_after` pushed forward by its lease: if the indexer dies, the job comes
-    back once the lease ends. A failed one comes back after a backoff, until `attempts` reaches
-    MEMORY_MAX_ATTEMPTS; then it stays, with its `last_error`, until `moe-router index --reindex`."""
+    """A turn still to index. Enqueued in the transaction that stores the turn (none is lost), taken with
+    FOR UPDATE SKIP LOCKED; a taken job's `run_after` moves by its lease (back if the indexer dies), a failed
+    one retries after a backoff until MEMORY_MAX_ATTEMPTS, then waits for `moe-router index --reindex`."""
 
     __tablename__ = "index_jobs"
     __table_args__ = (Index("ix_index_jobs_run_after", "run_after"),)

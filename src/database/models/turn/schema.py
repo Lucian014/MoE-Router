@@ -23,12 +23,8 @@ from database.base import Base
 
 
 class Turn(Base):
-    """One prompt + answer. Written in the same transaction that updates the
-    session, before the answer is returned, so the next prompt always sees it (docs/rag-planv2.md, 2).
-
-    `user_content` is the user's original prompt, never the assembled context: the context
-    is rebuilt for every request and not stored. `header` is filled in later by the memory
-    service when it chunks the turn."""
+    """One prompt + answer, stored with the session update before the answer ends, so the next prompt
+    sees it. `user_content` is the raw prompt, never the assembled context; the indexer sets `header`."""
 
     __tablename__ = "turns"
     __table_args__ = (
@@ -45,11 +41,11 @@ class Turn(Base):
     user_content: Mapped[str] = mapped_column(Text, nullable=False)
     assistant_content: Mapped[str] = mapped_column(Text, nullable=False)
     header: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # the header is the answer's first sentence (a prompt with no prose): shown as "Topic"
+    # header taken from the answer's first sentence (the prompt had no prose): shown as "Topic"
     header_from_answer: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
                                                      server_default="false")
 
-    # routing: what the classifier predicted and what was actually used (inherited or not)
+    # predicted = the classifiers' answer, effective = what routing used (possibly inherited)
     model_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     predicted_domain: Mapped[str | None] = mapped_column(String(64), nullable=True)
     predicted_complexity: Mapped[float | None] = mapped_column(REAL, nullable=True)
@@ -57,7 +53,7 @@ class Turn(Base):
     effective_complexity: Mapped[float | None] = mapped_column(REAL, nullable=True)
     inherited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
-    # context: how it was assembled (diagnostics and evaluation)
+    # how the context was assembled (diagnostics and evaluation)
     rag_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
     recent_turns: Mapped[int | None] = mapped_column(Integer, nullable=True)
     retrieved_chunk_ids: Mapped[list[int] | None] = mapped_column(ARRAY(BigInteger), nullable=True)

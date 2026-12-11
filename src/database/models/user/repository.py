@@ -19,7 +19,7 @@ class UserSummary:
 
 
 class UserRepository:
-    """Data access for `users`. Only flushes; get_session() owns the transaction."""
+    """Only flushes; get_session() owns the transaction."""
 
     def __init__(self, session: AsyncSession):
         self._session = session
@@ -39,6 +39,6 @@ class UserRepository:
         return [UserSummary(u, k, c) for u, k, c in rows]
 
     async def delete(self, name: str) -> bool:
-        """Deletes the user with their keys and conversations (ON DELETE CASCADE)."""
+        """With their keys and conversations (ON DELETE CASCADE). True if deleted."""
         result = await self._session.execute(delete(User).where(User.name == name).returning(User.id))
         return result.first() is not None

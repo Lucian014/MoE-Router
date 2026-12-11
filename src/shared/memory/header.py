@@ -1,17 +1,6 @@
-"""The turn header and the dense query (docs/rag-planv2.md 4.2, 4.4).
-
-Header: what a turn was about, put in front of each of its chunks before embedding / BM25 and
-shown as the title of its excerpts in the context. From the prompt's prose:
-    prose <= HEADER_MAX_TOKENS     the whole prose (most prompts pass unchanged)
-    longer                         sentences with "?" first, then from the end backwards, up to
-                                   HEADER_MAX_TOKENS, kept in their original order
-    no prose (only code / a log)   the first sentence of the answer (from_answer=True)
-
-Dense query: the same selection on the current prompt, so a pasted traceback next to a question
-doesn't dilute the vector; a prompt with no prose (only an error, a log, code) is used whole, or
-its LAST max_tokens tokens -- in a traceback the exception and its frame are at the end. The
-truncation is done here: Ollama would cut the end instead.
-"""
+"""Turn header (what a turn was about, prefixed to its chunks) and dense query, both from the prompt's prose:
+question sentences first, then from the end, within a token cap. A prompt with no prose uses its last tokens
+(a traceback's exception is at the end; Ollama would truncate the end instead)."""
 import re
 from collections.abc import Callable
 
@@ -47,14 +36,14 @@ def select_sentences(prose: str, max_tokens: int, count: Count = count_tokens) -
         candidate = " ".join(sents[j] for j in sorted(chosen | {i}))
         if count(candidate) <= max_tokens:
             chosen.add(i)
-    if not chosen and sents:                 # one huge sentence: its end, where questions are
+    if not chosen and sents:                 # one huge sentence: keep its end
         return tail_tokens(sents[order[0]], max_tokens, count)
     return " ".join(sents[j] for j in sorted(chosen))
 
 
 def extract_question(user_content: str, assistant_content: str,
                      count: Count = count_tokens) -> tuple[str, bool]:
-    """(header, from_answer)."""
+    """(header, from_answer): from the prompt's prose, else the answer's first sentence."""
     prose = prose_of(user_content)
     if prose:
         return select_sentences(prose, HEADER_MAX_TOKENS, count), False

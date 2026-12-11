@@ -17,7 +17,7 @@ spec:
         {{- include "moe.labels" . | nindent 8 }}
         app.kubernetes.io/component: router
       annotations:
-        # a new setting or secret restarts the pods; the registry doesn't (it is re-read live)
+        # setting/secret changes restart the pods; the registry is re-read live
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
@@ -29,12 +29,11 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # the router finishes the running requests for shutdownGraceSeconds (+ the preStop pause)
+      # shutdownGraceSeconds + the preStop sleep + margin
       terminationGracePeriodSeconds: {{ add (int .Values.shutdownGraceSeconds) 15 }}
       {{- if include "moe.usesDatabase" . }}
       initContainers:
-        # the schema, before the router starts. Every pod runs it; a lock in Postgres lets one at
-        # a time do it (the others find nothing to do)
+        # every pod runs it; a Postgres lock lets one at a time migrate
         - name: migrate
           image: {{ include "moe.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -59,7 +58,7 @@ spec:
               containerPort: 8080
           envFrom:
             {{- include "moe.envFrom" . | nindent 12 }}
-          # the port opens once the classifiers are loaded and the registry is valid
+          # the port opens once the classifiers and the registry are loaded
           startupProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 5
@@ -69,14 +68,14 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
-          # ready = registry loaded, classifiers loaded and, when used, Postgres answering
+          # registry and classifiers loaded, Postgres answering (when used)
           readinessProbe:
             httpGet: { path: /ready, port: http }
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 2
           lifecycle:
-            # SIGTERM only once the endpoints no longer send new requests here
+            # SIGTERM only once the endpoints stop sending requests here
             preStop:
               exec:
                 command: ["sleep", "5"]
@@ -102,7 +101,6 @@ spec:
           configMap:
             name: {{ include "moe.fullname" . }}-registry
         {{- with .Values.classifiers.existingClaim }}
-        # other classifier weights than the image's (router/classifier.py looks here first)
         - name: checkpoints
           persistentVolumeClaim:
             claimName: {{ . }}

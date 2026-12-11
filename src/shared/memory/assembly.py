@@ -1,26 +1,5 @@
-"""Context assembly: fit a session's memory into the chosen model's token budget
-
-
-    available = context_window - max_output_tokens - system - prompt - margin
-    available = min(available, max_context_tokens)          (only when that experiment is on)
-
-1. the last turn is always included (its texts are cut with "[…]" if it would take more than
-   last_turn_max_share of `available`)
-2. older turns, newest first and whole, while they fit in recent_max_share of `available`
-   (all of `available` when there are no fragments); the first that doesn't fit stops the walk,
-   so the included turns are always the most recent, contiguous ones
-3. fragments from turns that are not included whole, in the given (relevance) order: at most
-   max_per_turn per turn (0 = no cap), the first top_k of them, each added while it fits. A last
-   turn that was cut counts as not whole: its chunks stand in for the part that is missing ("explain
-   function X" after a pasted file finds the chunk with X), except those already in the kept text
-4. space still left: older turns whole again; a turn added this way drops its fragments
-
-Messages, in chronological order:
-    system   instructions
-    system   relevant excerpts, grouped by turn ("[turn N] Question: ...")   (only with fragments)
-    user / assistant pairs of the included turns
-    user     the current prompt
-"""
+"""Context assembly: fit a session's recent turns and retrieved fragments into the model's token budget.
+Messages: system, excerpts (only with fragments), the included user/assistant pairs, the current prompt."""
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -43,18 +22,17 @@ class Fragment:
     turn: int
     ord: int
     content: str
-    header: str = ""                  # the turn's header
-    header_from_answer: bool = False  # header taken from the answer: shown as "Topic", not "Question"
+    header: str = ""
+    header_from_answer: bool = False  # shown as "Topic", not "Question"
 
 
 @dataclass(frozen=True)
 class Budget:
     context_window: int
     max_output_tokens: int
-    margin: float = 0.10              # the pool's tokenizers differ from the reference one
+    margin: float = 0.10              # share of the context window: the pool's tokenizers differ from the reference
     recent_max_share: float = 0.6
     last_turn_max_share: float = 0.5
-    max_context_tokens: int = 0       # 0 = off; else a cap on `available` (the RAG_MAX_CONTEXT_TOKENS experiment)
 
 
 @dataclass
@@ -62,7 +40,7 @@ class AssembledContext:
     messages: list[dict[str, str]]
     recent_turns: int                 # turns included whole
     fragment_ids: list[int] = field(default_factory=list)
-    input_tokens: int = 0             # estimated, with the reference tokenizer
+    input_tokens: int = 0             # estimate (reference tokenizer)
     last_turn_truncated: bool = False
 
 
@@ -71,7 +49,7 @@ class PromptTooLongError(ValueError):
 
 
 def truncate_to(text: str, max_tokens: int, count: Callable[[str], int] = count_tokens) -> str:
-    """The longest prefix of `text` (plus " […]") that counts at most `max_tokens`."""
+    """The longest prefix of `text`, plus " […]", within `max_tokens`."""
     if count(text) <= max_tokens:
         return text
     lo, hi = 0, len(text)
@@ -94,7 +72,7 @@ def build_messages(
     top_k: int | None = None,
     max_per_turn: int = 0,
 ) -> AssembledContext:
-    """`turns` oldest first (as R1 returns them); `fragments` in relevance order (the pool)."""
+    """`turns` oldest first; `fragments` in relevance order. Raises PromptTooLongError."""
 
     def cost(text: str) -> int:
         return count(text) + MESSAGE_OVERHEAD_TOKENS
@@ -109,10 +87,8 @@ def build_messages(
         raise PromptTooLongError(
             f"the prompt needs {fixed} tokens with the system prompt, the model has "
             f"{budget.context_window} (of which {budget.max_output_tokens} for the answer)")
-    if budget.max_context_tokens:
-        available = min(available, budget.max_context_tokens)
 
-    # 1. the last turn, cut if it's too long
+    # 1. the last turn, cut if too long
     included: list[TurnText] = []
     last_truncated = False
     if turns:
@@ -124,7 +100,7 @@ def build_messages(
             included.append(last)
     used = sum(turn_cost(t) for t in included)
 
-    # 2. older turns, newest first, whole, contiguous
+    # 2. older turns whole, newest first; the first that doesn't fit stops, so they stay contiguous
     recent_cap = int(budget.recent_max_share * available) if fragments else available
     older = list(turns[:-1])
     while older and used + turn_cost(older[-1]) <= recent_cap:
@@ -132,7 +108,7 @@ def build_messages(
         included.insert(0, t)
         used += turn_cost(t)
 
-    # 3. fragments of the turns that are not included whole, and of the last turn when it was cut
+    # 3. fragments of turns not included whole (a cut last turn counts, minus the text it kept)
     whole = {t.turn for t in included}
     kept = ""
     if last_truncated:
@@ -145,7 +121,7 @@ def build_messages(
     eligible = _cap_per_turn([f for f in fragments if missing(f)], max_per_turn)
     chosen = _fit_fragments(eligible[:top_k], available - used, count)
 
-    # 4. space left: more older turns whole, dropping their fragments
+    # 4. room left: more older turns whole, dropping their fragments
     while older:
         t = older[-1]
         freed = [f for f in chosen if f.turn == t.turn]
@@ -176,8 +152,7 @@ def build_messages(
 
 
 def _shrink_turn(t: TurnText, cap: int, cost, count) -> TurnText:
-    """Cut the answer first (the prompt is usually the short part); if the prompt alone is too
-    long, both get half."""
+    """Cut the answer first (usually the long part); if the prompt alone is too long, each gets half."""
     room = cap - cost(t.user) - MESSAGE_OVERHEAD_TOKENS
     if room >= cap // 4:
         return TurnText(t.turn, t.user, truncate_to(t.assistant, room, count))
@@ -211,8 +186,7 @@ def _excerpts_cost(fragments: Sequence[Fragment], count) -> int:
 
 
 def render_excerpts(fragments: Sequence[Fragment]) -> str:
-    """Fragments grouped by turn, turns and chunks in conversation order, "[…]" between chunks
-    that are not consecutive in their turn."""
+    """Fragments grouped by turn in conversation order, "[…]" between non-consecutive chunks of a turn."""
     if not fragments:
         return ""
     by_turn: dict[int, list[Fragment]] = {}

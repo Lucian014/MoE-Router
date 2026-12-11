@@ -8,10 +8,8 @@ from database.base import Base
 
 
 class ChatSession(Base):
-    """One conversation of a user. Holds the effective routing state of its last turn, which the
-    router inherits when a prompt is too short or too ambiguous to classify (docs/rag-planv2.md, 4.1).
-
-    Named ChatSession, not Session, to stay clear of SQLAlchemy's own Session."""
+    """A user's conversation, with the effective routing of its last turn (inherited by short or
+    ambiguous prompts). Not named Session, to stay clear of SQLAlchemy's."""
 
     __tablename__ = "sessions"
     __table_args__ = (Index("ix_sessions_user_activity", "user_id", "last_activity_at"),)
@@ -34,8 +32,7 @@ class ChatSession(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-    # the request in progress and until when it may hold the conversation:
-    # one request at a time per conversation, see ChatSessionRepository.claim()
+    # one request at a time per conversation: see ChatSessionRepository.claim()
     busy_request: Mapped[str | None] = mapped_column(String(64), nullable=True)
     busy_until: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

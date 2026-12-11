@@ -1,6 +1,4 @@
-{{/* ---------------------------------------------------------------- names and labels */}}
-
-{{/* Prefix of every resource: the release name (e.g. "moe" -> moe-router, moe-postgres). */}}
+{{/* The release name: resources are <release>-router, <release>-postgres, ... */}}
 {{- define "moe.fullname" -}}
 {{- .Release.Name | trunc 40 | trimSuffix "-" -}}
 {{- end -}}
@@ -13,8 +11,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{/* Selector labels are immutable: name + instance + component.
-     Usage: include "moe.selectorLabels" (dict "root" . "component" "router") */}}
+{{/* Immutable once deployed. Usage: include "moe.selectorLabels" (dict "root" . "component" "router") */}}
 {{- define "moe.selectorLabels" -}}
 app.kubernetes.io/name: {{ .root.Chart.Name }}
 app.kubernetes.io/instance: {{ .root.Release.Name }}
@@ -41,14 +38,10 @@ storageClassName: {{ . | quote }}
 {{- end }}
 {{- end -}}
 
-{{/* ---------------------------------------------------------------- what is on */}}
-
-{{/* "true" when the router needs Postgres: keys (issued or trusted) or memory. */}}
+{{/* "true" (else "") when the router needs Postgres. */}}
 {{- define "moe.usesDatabase" -}}
 {{- if or (ne .Values.auth.mode "none") .Values.memory.enabled -}}true{{- end -}}
 {{- end -}}
-
-{{/* ---------------------------------------------------------------- Postgres */}}
 
 {{- define "moe.postgres.host" -}}
 {{- if .Values.postgresql.enabled -}}
@@ -62,15 +55,11 @@ storageClassName: {{ . | quote }}
 {{- if .Values.postgresql.enabled -}}5432{{- else -}}{{ .Values.postgresql.external.port }}{{- end -}}
 {{- end -}}
 
-{{/* The Secret with POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD (generated or existing). */}}
 {{- define "moe.postgres.secretName" -}}
 {{- .Values.postgresql.auth.existingSecret | default (printf "%s-postgres" (include "moe.fullname" .)) -}}
 {{- end -}}
 
-{{/* ---------------------------------------------------------------- the router's containers */}}
-
-{{/* envFrom of every router container (serve, migrate, index): the settings, the Postgres
-     credentials, the secret env. */}}
+{{/* Shared by the serve, migrate and index containers. */}}
 {{- define "moe.envFrom" -}}
 - configMapRef:
     name: {{ include "moe.fullname" . }}-config
@@ -87,13 +76,9 @@ storageClassName: {{ . | quote }}
 {{- end }}
 {{- end -}}
 
-{{/* ---------------------------------------------------------------- secrets */}}
-
-{{/* A password: the explicit value if set; otherwise the one already stored in the Secret
-     (helm lookup, so a generated password survives upgrades); otherwise a new random one.
-     Changing it here does NOT change it inside a running Postgres: it reads it only when its
-     data volume is first initialised. `helm template` / Argo CD can't look up live Secrets and
-     generate a new value on every render: use auth.existingSecret there.
+{{/* The given value, else the one already in the Secret (lookup: survives upgrades), else random.
+     Postgres reads it only when its volume is first initialised. `helm template` / Argo CD can't
+     lookup and regenerate it on every render: use existingSecret there.
      Usage: include "moe.password" (dict "root" . "secret" "<name>" "key" "<key>" "value" ...) */}}
 {{- define "moe.password" -}}
 {{- $existing := lookup "v1" "Secret" .root.Release.Namespace .secret -}}
@@ -106,9 +91,7 @@ storageClassName: {{ . | quote }}
 {{- end -}}
 {{- end -}}
 
-{{/* ---------------------------------------------------------------- checks */}}
-
-{{/* Fails the render on settings that can't work together. Included by the router Deployment. */}}
+{{/* Fails the render on incompatible settings. Included by the router Deployment. */}}
 {{- define "moe.validate" -}}
 {{- if not (has .Values.auth.mode (list "none" "keys" "trusted")) }}
 {{- fail (printf "auth.mode %q: none, keys or trusted" .Values.auth.mode) }}
@@ -121,5 +104,12 @@ storageClassName: {{ . | quote }}
 {{- end }}
 {{- if not .Values.registry.models }}
 {{- fail "registry.models is empty: the router needs at least one model" }}
+{{- end }}
+{{- $names := list }}
+{{- range .Values.registry.models }}{{ $names = append $names .name }}{{ end }}
+{{- if not .Values.registry.default_model }}
+{{- fail (printf "registry.default_model is required: the model that answers when routing finds none, one of %s (e.g. --set registry.default_model=%s)" (join ", " $names) (first $names)) }}
+{{- else if not (has .Values.registry.default_model $names) }}
+{{- fail (printf "registry.default_model %q is not one of registry.models: %s" .Values.registry.default_model (join ", " $names)) }}
 {{- end }}
 {{- end -}}

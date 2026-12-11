@@ -118,7 +118,7 @@ class Candidate:
 
 async def index_sessions(sessions: list[Session], embedder: CachedEmbedder,
                          representations: Sequence[str] = ("header",)) -> list[IndexedSession]:
-    """Index every turn the way memory/indexer.py does; `representations` adds "plain" (chunks
+    """Index every turn the way moe_router/indexing.py does; `representations` adds "plain" (chunks
     embedded without the header) for the header ablation."""
     out, next_id = [], 1
     for s in sessions:

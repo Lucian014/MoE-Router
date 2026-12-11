@@ -1,29 +1,10 @@
-"""
-router/classifier_input.py -- what the classifiers are given when a prompt is longer than they read.
-
-A Laya classifier reads max_len tokens (512), of which up to head_max_len (256) are its question and
-options: the prompt gets the rest, ~250 tokens, and Laya keeps the START of a longer prompt without a
-warning. A pasted document with the request written after it ("<article>\n\nRezumă textul de mai
-sus.") is then classified on the article alone (research/classifier_eval/long_prompts.py: 42% correct
-on prose documents with the request at the end).
-
-    edges   (CLASSIFIER_INPUT=edges, the default)
-            a prompt that fits is given as it is (most prompts: the distribution the classifiers were
-            trained on); a longer one becomes its short first and / or last paragraph -- where a
-            request next to a pasted document usually is -- followed by the start of the rest, which
-            says what the document is (an article, code, a log). No short paragraph at either end:
-            the start and the end of the prompt, "[…]" between (head_tail)
-    raw     the prompt as it is (Laya cuts it)
-
-Shapes only (blank lines, paragraph lengths), no word lists: the rule holds in any language.
-Measured with the domain classifier: 81% -> 97% on long prompts, 42% -> 94% on prose documents with
-the request at the end, no loss with the request at the start.
-"""
+"""What a classifier is given when a prompt exceeds its ~250-token window (Laya silently keeps the start).
+`edges` (default): a short first/last paragraph, usually the request, + the start of the rest (domain accuracy
+on long prompts 81% -> 97%); `raw`: the prompt as is. Shapes only, no word lists."""
 from collections.abc import Callable
 
 EDGE_MAX_TOKENS = 60                   # a paragraph this short at either end is taken as the request
 GAP = "\n[…]\n"
-STRATEGIES = ("edges", "raw")
 
 Count = Callable[[str], int]
 
@@ -78,8 +59,7 @@ def head_tail(text: str, budget: int, count: Count) -> str:
 
 
 def edges(text: str, budget: int, count: Count, edge_max: int = EDGE_MAX_TOKENS) -> str:
-    """A short first and / or last paragraph (the request, usually) + the start of what is between.
-    No short paragraph at either end: head_tail."""
+    """A short first and/or last paragraph + the start of what is between; head_tail if neither end is short."""
     if count(text) <= budget:
         return text
     paras = paragraphs(text)
@@ -102,8 +82,7 @@ def edges(text: str, budget: int, count: Count, edge_max: int = EDGE_MAX_TOKENS)
 
 
 def classifier_text(prompt: str, budget: int, count: Count, strategy: str = "edges") -> tuple[str, str]:
-    """(the text to classify, how it was made): "full" -- the prompt fits; "edges" -- shaped here;
-    "cut" -- too long and given raw, so Laya keeps its start."""
+    """(text, how): "full" (fits), "edges" (shaped here) or "cut" (given raw: Laya keeps its start)."""
     if count(prompt) <= budget:
         return prompt, "full"
     if strategy == "raw":

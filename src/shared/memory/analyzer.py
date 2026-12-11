@@ -1,32 +1,13 @@
-"""The BM25 analyzer (docs/rag-planv2.md 4.5): the same function at indexing (chunks.terms) and at
-query time, so a term matches only if both sides produce it the same way.
-
-No word lists. Which words carry no information (articles, prepositions, question words, in any
-language) is learned from the data, not written down: BM25 takes its IDF from the whole indexed
-corpus (retrieval.TermStats), where such words are everywhere and so weigh almost nothing. The
-analyzer therefore keeps every token and leaves the weighting to the statistics.
-
-    - lowercase, diacritics removed (ă -> a, ș/ş -> s), so text typed without diacritics matches
-    - tokens are runs of letters and digits in any script: numbers of any length (2001, 4),
-      Greek letters (λ, σ), Cyrillic, ... -- none is dropped for being short
-    - LaTeX commands (\\frac, \\sum) dropped; the variables and words in formulas stay
-    - identifiers kept whole AND split: create_access_token -> create_access_token, create,
-      access, token; getUserName -> getusername, get, user, name. Exact names are where BM25
-      beats embeddings
-    - words stemmed with every Snowball stemmer in RAG_BM25_STEMMERS, one term per distinct
-      stem: the same word gives the same terms whatever the language of the text around it, so
-      the language never has to be detected (identifiers are not stemmed)
-
-Changing any rule here changes ANALYZER_VERSION; the stemmers are part of version() too, so the
-memory service recomputes the stored terms when either changes (chunking.index_version).
-"""
+"""BM25 terms for indexing and search: lowercase, no diacritics, identifiers kept whole and split,
+configurable Snowball stemmers. No stopword lists: corpus-wide IDF makes function words weigh ~nothing.
+Changing any rule means bumping ANALYZER_VERSION (the stemmers are fingerprinted in version())."""
 import hashlib
 import re
 import unicodedata
 from collections.abc import Sequence
 from functools import lru_cache
 
-ANALYZER_VERSION = "2"     # 2: any script, every token kept (IDF on the corpus), configurable stemmers
+ANALYZER_VERSION = "2"
 
 _LATEX_COMMAND = re.compile(r"\\[A-Za-z]+")
 _TOKEN = re.compile(r"\w+(?:\.\w+)*")
@@ -47,21 +28,21 @@ def _stemmers(languages: tuple[str, ...]):
 
 
 def version(languages: Sequence[str] | None = None) -> str:
-    """ANALYZER_VERSION plus a fingerprint of the stemmers: short enough for chunks.chunker_version."""
+    """ANALYZER_VERSION plus a short fingerprint of the stemmers (stored in chunks.chunker_version)."""
     languages = tuple(languages) if languages is not None else configured_stemmers()
     digest = hashlib.sha1(",".join(languages).encode()).hexdigest()[:6]
     return f"a{ANALYZER_VERSION}-{digest}"
 
 
 def strip_diacritics(text: str) -> str:
-    # the cedilla forms (ş ţ) and the comma forms (ș ț) both decompose to a base letter + a mark
+    # both the cedilla (ş ţ) and comma (ș ț) forms decompose to base letter + mark
     decomposed = unicodedata.normalize("NFKD", text)
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
 def analyze(text: str, languages: Sequence[str] | None = None) -> list[str]:
-    """Terms of `text`, in order, with repetitions (BM25 needs the term frequencies).
-    `languages`: the Snowball stemmers to apply; default RAG_BM25_STEMMERS."""
+    """Terms of `text` in order, with repetitions (BM25 needs term frequencies).
+    `languages`: Snowball stemmers to apply; default RAG_BM25_STEMMERS."""
     stemmers = _stemmers(tuple(languages) if languages is not None else configured_stemmers())
     text = strip_diacritics(_LATEX_COMMAND.sub(" ", text))
     terms: list[str] = []
