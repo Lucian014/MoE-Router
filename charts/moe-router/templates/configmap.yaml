@@ -17,6 +17,9 @@ data:
   COMPLEXITY_THRESHOLD: {{ .Values.classifiers.complexityThreshold | quote }}
   OMP_NUM_THREADS: {{ .Values.classifiers.threads | quote }}
   CHECKPOINT_DIR: /checkpoints
+  {{- if .Values.extraCA.configMap }}
+  EXTRA_CA_FILE: /etc/moe-ca/ca.crt
+  {{- end }}
   {{- if include "moe.usesDatabase" . }}
   POSTGRES_HOST: {{ include "moe.postgres.host" . | quote }}
   POSTGRES_PORT: {{ include "moe.postgres.port" . | quote }}

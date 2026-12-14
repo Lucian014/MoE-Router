@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import httpx
 
 from moe_router.registry import Model, Registry
+from shared.tls import ssl_context
 
 
 @dataclass(frozen=True)
@@ -18,8 +19,9 @@ class Status:
     error: str | None = None
 
 
-async def list_served(client: httpx.AsyncClient, url: str, api_key: str | None, timeout: float) -> list[dict]:
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+async def list_served(client: httpx.AsyncClient, url: str, api_key: str | None, timeout: float,
+                      headers: tuple[tuple[str, str], ...] = ()) -> list[dict]:
+    headers = {**dict(headers), **({"Authorization": f"Bearer {api_key}"} if api_key else {})}
     r = await client.get(f"{url}/models", headers=headers, timeout=timeout)
     r.raise_for_status()
     data = r.json().get("data")
@@ -49,7 +51,7 @@ def status_of(model: Model, served: list[dict]) -> Status:
 class HealthMonitor:
     def __init__(self, timeout: float = 5.0, transport: httpx.AsyncBaseTransport | None = None):
         self.timeout = timeout
-        self._client = httpx.AsyncClient(transport=transport)
+        self._client = httpx.AsyncClient(transport=transport, verify=ssl_context())
         self.statuses: dict[str, Status] = {}
 
     async def close(self) -> None:
@@ -57,19 +59,19 @@ class HealthMonitor:
 
     async def check(self, registry: Registry) -> dict[str, tuple[Status | None, Status]]:
         """-> {name: (previous, new)} for the models whose up/down changed."""
-        groups: dict[tuple[str, str | None], list[Model]] = {}
+        groups: dict[tuple[str, str | None, tuple[tuple[str, str], ...]], list[Model]] = {}
         for m in registry.enabled:
-            groups.setdefault((m.url, m.api_key()), []).append(m)
+            groups.setdefault((m.url, m.api_key(), m.headers), []).append(m)
 
-        async def probe(url, key):
+        async def probe(url, key, headers):
             try:
-                return await list_served(self._client, url, key, self.timeout)
+                return await list_served(self._client, url, key, self.timeout, headers)
             except Exception as e:
                 return e
 
-        answers = await asyncio.gather(*(probe(url, key) for url, key in groups))
+        answers = await asyncio.gather(*(probe(*group) for group in groups))
         statuses, changed = {}, {}
-        for ((url, _), models), answer in zip(groups.items(), answers):
+        for ((url, _, _), models), answer in zip(groups.items(), answers):
             for m in models:
                 if isinstance(answer, Exception):
                     reason = str(answer) or type(answer).__name__

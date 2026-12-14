@@ -3,6 +3,7 @@ category + complexity tier; selection falls back to another model of the categor
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,8 @@ from router.domain_schema import LABELS as CATEGORIES
 from shared.config import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS
 
 AUTO = "auto"                       # the model name clients send to be routed
+
+log = logging.getLogger(__name__)
 
 
 class RegistryError(ValueError):
@@ -31,6 +34,8 @@ class _Strict(BaseModel):
 class Defaults(_Strict):
     url: str | None = None
     api_key_env: str | None = None
+    api_key_file: str | None = None
+    headers: dict[str, str] = {}
     context_window: int = Field(DEFAULT_CONTEXT_WINDOW, gt=0)
     max_output_tokens: int = Field(DEFAULT_MAX_OUTPUT_TOKENS, gt=0)
     max_concurrency: int = Field(8, gt=0)
@@ -42,6 +47,8 @@ class _Entry(_Strict):
     url: str | None = None
     served_name: str | None = None
     api_key_env: str | None = None
+    api_key_file: str | None = None
+    headers: dict[str, str] = {}
     categories: list[str] = []
     tier: str | None = None
     enabled: bool = True
@@ -66,6 +73,8 @@ class Model:
     enabled: bool = True
     served_name: str | None = None  # None = discovered by the health check
     api_key_env: str | None = None
+    api_key_file: str | None = None # read again when it changes (a rotated Kubernetes token)
+    headers: tuple[tuple[str, str], ...] = ()   # sent with every request to the model's server
     context_window: int | None = None   # None = discovered (vLLM max_model_len), else the default
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     max_concurrency: int = 8
@@ -75,7 +84,36 @@ class Model:
         return category in self.categories and (level is None or self.tier in (None, level))
 
     def api_key(self) -> str | None:
+        if self.api_key_file:
+            return _key_files.read(self.api_key_file)
         return (os.environ.get(self.api_key_env) or None) if self.api_key_env else None
+
+
+class _KeyFiles:
+    """api_key_file contents, re-read when the file changes. An unreadable file = no key (the server's 401
+    shows up in /ready), logged once per new error."""
+
+    def __init__(self):
+        self._cache: dict[str, tuple[tuple[int, int] | str, str | None]] = {}
+
+    def read(self, path: str) -> str | None:
+        try:
+            st = os.stat(path)
+            stamp: tuple[int, int] | str = (st.st_mtime_ns, st.st_size)
+            hit = self._cache.get(path)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+            with open(path, encoding="utf-8") as f:
+                value = f.read().strip() or None
+        except OSError as e:
+            stamp, value = f"{type(e).__name__}: {e.strerror or e}", None
+            if self._cache.get(path, (None,))[0] != stamp:
+                log.warning("api_key_file %s can't be read (%s): requests go without a key", path, stamp)
+        self._cache[path] = (stamp, value)
+        return value
+
+
+_key_files = _KeyFiles()
 
 
 @dataclass(frozen=True)
@@ -137,6 +175,7 @@ def _format_validation(e: ValidationError) -> list[str]:
 
 
 def _resolve(entry: _Entry, d: Defaults) -> Model:
+    own_key = entry.api_key_env is not None or entry.api_key_file is not None
     return Model(
         name=entry.name,
         url=(entry.url or d.url or "").rstrip("/"),
@@ -144,7 +183,10 @@ def _resolve(entry: _Entry, d: Defaults) -> Model:
         tier=entry.tier,
         enabled=entry.enabled,
         served_name=entry.served_name,
-        api_key_env=entry.api_key_env if entry.api_key_env is not None else d.api_key_env,
+        # a model naming its own key (either way) doesn't inherit the defaults' key
+        api_key_env=entry.api_key_env if own_key else d.api_key_env,
+        api_key_file=entry.api_key_file if own_key else d.api_key_file,
+        headers=tuple({**d.headers, **entry.headers}.items()),
         context_window=entry.context_window,
         max_output_tokens=entry.max_output_tokens or d.max_output_tokens,
         max_concurrency=entry.max_concurrency or d.max_concurrency,
@@ -165,6 +207,11 @@ def validate(models: list[Model], default_model: str) -> tuple[list[str], list[s
             errors.append(f"{AUTO!r} is reserved (clients send it to be routed), rename the model")
         if not m.url:
             errors.append(f"{m.name}: no url (set it on the model or in defaults)")
+        if m.api_key_env and m.api_key_file:
+            errors.append(f"{m.name}: api_key_env and api_key_file both set, use one")
+        for h, _ in m.headers:
+            if h.lower() in ("authorization", "content-type"):
+                errors.append(f"{m.name}: header {h!r} is set by the router (the key: api_key_env / api_key_file)")
         if m.tier is not None and m.tier not in LEVELS:
             errors.append(f"{m.name}: tier must be one of {LEVELS} or left out (= both), got {m.tier!r}")
         for c in m.categories:

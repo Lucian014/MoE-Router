@@ -68,6 +68,58 @@ def test_api_key_comes_from_the_named_env_var(monkeypatch):
     assert reg.get("coder").api_key() == "secret"
 
 
+
+def test_api_key_file_is_read_again_when_it_changes(tmp_path):
+    token = tmp_path / "token"
+    reg = registry(f"""
+  - name: coder
+    categories: [coding]
+    api_key_file: {token}
+""")
+    coder = reg.get("coder")
+    assert coder.api_key() is None                            # not there (yet): no key, no crash
+    token.write_text("first\n")
+    assert coder.api_key() == "first"
+    token.write_text("second-and-longer\n")                  # the kubelet rotating the token
+    assert coder.api_key() == "second-and-longer"
+
+
+def test_a_models_own_key_replaces_the_defaults_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHARED_KEY", "shared")
+    (tmp_path / "token").write_text("own")
+    reg = registry(f"""
+  - name: coder
+    categories: [coding]
+    api_key_file: {tmp_path / "token"}
+""", base=BASE.replace("defaults:\n", "defaults:\n  api_key_env: SHARED_KEY\n"))
+    assert reg.get("general").api_key() == "shared"
+    assert (reg.get("coder").api_key_env, reg.get("coder").api_key()) == (None, "own")
+
+
+def test_api_key_env_and_file_on_one_model_is_an_error():
+    errors = errors_of(BASE + """
+  - name: coder
+    categories: [coding]
+    api_key_env: CODER_KEY
+    api_key_file: /var/run/token
+""")
+    assert any("api_key_env and api_key_file" in e for e in errors)
+
+
+def test_headers_from_defaults_and_model_are_merged():
+    reg = registry("""
+  - name: coder
+    categories: [coding]
+    headers: { x-gateway-model-name: Coder, x-team: ai }
+""", base=BASE.replace("defaults:\n", "defaults:\n  headers: { x-team: all, x-env: dev }\n"))
+    assert dict(reg.get("general").headers) == {"x-team": "all", "x-env": "dev"}
+    assert dict(reg.get("coder").headers) == {"x-team": "ai", "x-env": "dev", "x-gateway-model-name": "Coder"}
+
+
+def test_headers_the_router_sets_are_refused():
+    errors = errors_of(BASE.replace("defaults:\n", "defaults:\n  headers: { Authorization: Bearer x }\n"))
+    assert any("'Authorization' is set by the router" in e for e in errors)
+
 # ------------------------------------------------------------------ selection
 def test_one_model_serves_several_categories():
     reg = registry("""

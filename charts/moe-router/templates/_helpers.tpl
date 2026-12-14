@@ -18,6 +18,30 @@ app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
+{{- define "moe.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{ .Values.serviceAccount.name | default (printf "%s-router" (include "moe.fullname" .)) }}
+{{- else -}}
+{{ .Values.serviceAccount.name | default "default" }}
+{{- end -}}
+{{- end -}}
+
+{{/* The extra CA's mount and volume (router, indexer), when extraCA.configMap is set. */}}
+{{- define "moe.extraCA.mount" -}}
+- name: extra-ca
+  mountPath: /etc/moe-ca
+  readOnly: true
+{{- end -}}
+
+{{- define "moe.extraCA.volume" -}}
+- name: extra-ca
+  configMap:
+    name: {{ .Values.extraCA.configMap }}
+    items:
+      - key: {{ .Values.extraCA.key }}
+        path: ca.crt
+{{- end -}}
+
 {{- define "moe.image" -}}
 {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
 {{- end -}}
