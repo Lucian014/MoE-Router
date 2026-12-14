@@ -1,5 +1,5 @@
 {{- /* Router: only networkPolicy.from (with auth.mode trusted, the gateway) and the release's pods.
-       Postgres: only the router and the indexer. Egress is not limited. */ -}}
+       Postgres and the embedding server: only the router and the indexer. Egress is not limited. */ -}}
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -40,6 +40,30 @@ spec:
   ingress:
     - ports:
         - port: postgres
+      from:
+        {{- range list "router" "indexer" }}
+        - podSelector:
+            matchLabels:
+              {{- include "moe.selectorLabels" (dict "root" $ "component" .) | nindent 14 }}
+        {{- end }}
+{{- end }}
+{{- if include "moe.embeddings.enabled" . }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "moe.fullname" . }}-embeddings
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+    app.kubernetes.io/component: embeddings
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "moe.selectorLabels" (dict "root" . "component" "embeddings") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: http
       from:
         {{- range list "router" "indexer" }}
         - podSelector:

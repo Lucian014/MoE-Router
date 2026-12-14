@@ -55,6 +55,19 @@ storageClassName: {{ . | quote }}
 {{- if .Values.postgresql.enabled -}}5432{{- else -}}{{ .Values.postgresql.external.port }}{{- end -}}
 {{- end -}}
 
+{{/* "true" (else "") when the release runs its own embedding server. */}}
+{{- define "moe.embeddings.enabled" -}}
+{{- if and .Values.memory.enabled .Values.memory.embedding.server.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "moe.embeddings.url" -}}
+{{- if include "moe.embeddings.enabled" . -}}
+http://{{ include "moe.fullname" . }}-embeddings:8080/v1
+{{- else -}}
+{{ .Values.memory.embedding.url }}
+{{- end -}}
+{{- end -}}
+
 {{- define "moe.postgres.secretName" -}}
 {{- .Values.postgresql.auth.existingSecret | default (printf "%s-postgres" (include "moe.fullname" .)) -}}
 {{- end -}}
@@ -99,8 +112,13 @@ storageClassName: {{ . | quote }}
 {{- if and .Values.memory.enabled (eq .Values.auth.mode "none") }}
 {{- fail "memory.enabled needs auth.mode keys or trusted: a conversation belongs to a user" }}
 {{- end }}
-{{- if and .Values.memory.enabled (not .Values.memory.embedding.url) }}
-{{- fail "memory.enabled needs memory.embedding.url (an OpenAI-compatible server: POST {url}/embeddings)" }}
+{{- if .Values.memory.enabled }}
+{{- $emb := .Values.memory.embedding }}
+{{- if and $emb.server.enabled $emb.url }}
+{{- fail "memory.embedding: server.enabled or url, not both (with server.enabled the URL is the release's own)" }}
+{{- else if not (or $emb.server.enabled $emb.url) }}
+{{- fail "memory.enabled needs an embedding server: memory.embedding.server.enabled=true (one in this release) or memory.embedding.url (an OpenAI-compatible server: POST {url}/embeddings)" }}
+{{- end }}
 {{- end }}
 {{- if not .Values.registry.models }}
 {{- fail "registry.models is empty: the router needs at least one model" }}

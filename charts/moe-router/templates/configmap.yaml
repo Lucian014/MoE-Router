@@ -22,7 +22,7 @@ data:
   POSTGRES_PORT: {{ include "moe.postgres.port" . | quote }}
   {{- end }}
   {{- if .Values.memory.enabled }}
-  EMBEDDING_URL: {{ .Values.memory.embedding.url | quote }}
+  EMBEDDING_URL: {{ include "moe.embeddings.url" . | quote }}
   EMBEDDING_MODEL: {{ .Values.memory.embedding.model | quote }}
   {{- end }}
   {{- range $name, $value := .Values.env }}

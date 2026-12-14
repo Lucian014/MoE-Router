@@ -35,10 +35,35 @@ auth:
 # Conversation memory in Postgres (/v1/conversations); needs auth.mode keys or trusted.
 memory:
   enabled: true
+  # The embedding server: `server.enabled` (one in this release) or `url` (one of your own), not both.
   embedding:
-    url: ""                   # required: OpenAI-compatible, POST {url}/embeddings, 1024 dims (bge-m3)
+    url: ""                   # OpenAI-compatible, POST {url}/embeddings, 1024 dims (bge-m3)
     model: bge-m3
     # token, if needed: EMBEDDING_API_KEY in secretEnv
+    server:
+      enabled: false          # true: BAAI/bge-m3 on CPU in <release>-embeddings (Text Embeddings Inference)
+      image:
+        repository: ghcr.io/huggingface/text-embeddings-inference
+        tag: cpu-1.10.1
+        pullPolicy: IfNotPresent
+      modelId: BAAI/bge-m3    # downloaded from Hugging Face on the first start (~2.3 GB), kept in the PVC
+      # tokens per forward pass. The default 16384 needs >8 GB RAM at start-up; 2048 ~3.4 GB.
+      # Longer texts are truncated: the router's chunks are ~550 tokens, its queries at most 512.
+      maxBatchTokens: 2048
+      threads: 2              # match the CPU limit
+      persistence:
+        enabled: true         # false: an emptyDir, the model is downloaded again on every start
+        size: 5Gi
+        storageClass: ""
+      resources:
+        requests: { cpu: "1", memory: 4Gi }
+        limits: { cpu: "2", memory: 5Gi }
+      # merged over podSecurityContext. The image has no user of its own: off OpenShift (which assigns
+      # one) runAsNonRoot refuses it unless e.g. runAsUser: 1001; any UID works
+      podSecurityContext: {}
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
   indexer:
     separate: false           # true: index in <release>-indexer instead of the router pods
     replicas: 1
@@ -98,7 +123,7 @@ ingress:
   tls: []
 
 # Only `from` (plus the release's own pods) may reach the router: with auth.mode trusted, just the
-# gateway. Default: OpenShift's ingress router.
+# gateway. Default: OpenShift's ingress router. Postgres and the embedding server: only the router and the indexer.
 networkPolicy:
   enabled: true
   from:

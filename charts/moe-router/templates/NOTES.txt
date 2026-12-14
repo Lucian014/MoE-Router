@@ -4,6 +4,13 @@ The pods start once the schema is migrated and the classifiers are loaded:
   kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
   kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "moe.fullname" . }}-router --all-containers
 
+{{- if include "moe.embeddings.enabled" . }}
+The embedding server downloads {{ .Values.memory.embedding.server.modelId }} on its first start (~2.3 GB, minutes):
+  kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "moe.fullname" . }}-embeddings -f
+Until it is ready, conversations answer without retrieved memory and their turns are not indexed; index them after:
+  kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "moe.fullname" . }}-router -- python -m moe_router index --reindex
+{{- end }}
+
 Inside the cluster: http://{{ include "moe.fullname" . }}-router.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/v1  (OpenAI-compatible, model "auto")
 {{- if .Values.route.enabled }}
 Outside: the Route {{ include "moe.fullname" . }}-router (oc get route -n {{ .Release.Namespace }})
