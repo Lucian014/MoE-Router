@@ -28,6 +28,8 @@ build/
 src/router/checkpoints/
 research/resources/
 research/laya/
+research/classifier_training/runs/
+research/classifier_training/data/
 
 # --- Helm (chart dependencies and packaged charts) ---
 charts/*/charts/
