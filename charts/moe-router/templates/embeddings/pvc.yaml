@@ -1,0 +1,17 @@
+{{- /* The downloaded model only: deleted with the release, downloaded again on the next install. */ -}}
+{{- if and (include "moe.embeddings.enabled" .) .Values.memory.embedding.server.persistence.enabled }}
+{{- $p := .Values.memory.embedding.server.persistence }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "moe.fullname" . }}-embeddings
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+    app.kubernetes.io/component: embeddings
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- include "moe.storageClass" $p | nindent 2 }}
+  resources:
+    requests:
+      storage: {{ $p.size }}
+{{- end }}

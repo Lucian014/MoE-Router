@@ -1,23 +1,26 @@
 # charts/moe-router
 
-The MoE Router on Kubernetes / OpenShift: the router Deployment and, optionally, its Postgres. The
-models and the embedding model run elsewhere (the company's vLLM, TGI, ... servers); the chart only
-points the router at them. Every setting is in `values.yaml`, with comments.
+The MoE Router on Kubernetes / OpenShift: the router Deployment and, optionally, its Postgres and
+its embedding server. The models run elsewhere (the company's vLLM, TGI, ... servers); the chart
+only points the router at them. Every setting is in `values.yaml`, with comments.
 
 ```
 gateway (checks the API keys) --> Service moe-router --> pods: python -m moe_router serve
                                     NetworkPolicy:          init: db upgrade; classifiers in the image
                                     only the gateway        ConfigMap moe-registry (the models, live)
                                                         --> Postgres (StatefulSet or external)
-                                                        --> model servers, embedding server
+                                                        --> embedding server (in the release or elsewhere)
+                                                        --> model servers
 ```
 
 ## Install
 
 The least an install needs: the models (`registry.models`), the default model
-(`registry.default_model`) and the embedding server (`memory.embedding.url`). The chart has no
-models of its own. The classifiers are in the image: a pod downloads nothing. A values file
-of your own, e.g. `my-values.yaml`:
+(`registry.default_model`) and an embedding server: the release's own
+(`memory.embedding.server.enabled`, see [below](#the-embedding-server)) or one of yours
+(`memory.embedding.url`). The chart has no models of its own. The classifiers are in the image:
+a router pod downloads nothing. `examples/maas.yaml` is a complete file for models behind an
+OpenAI-compatible gateway with one key. A values file of your own, e.g. `my-values.yaml`:
 
 ```yaml
 image:
@@ -59,9 +62,10 @@ that isn't in `models`, ...).
 | `moe-router` (Deployment) | `serve`; before it the init container `db upgrade` (the schema; every pod runs it, a Postgres lock lets one at a time) |
 | `moe-postgres` (StatefulSet) | Postgres 16 + pgvector, one pod, a PVC (`postgresql.enabled=false`: `postgresql.external`) |
 | `moe-indexer` (Deployment) | only with `memory.indexer.separate`: indexes the turns away from the router pods |
+| `moe-embeddings` (Deployment) | only with `memory.embedding.server.enabled`: bge-m3 on CPU, a PVC with the downloaded model |
 | `moe-registry` (ConfigMap) | `registry` from the values, mounted as a directory: re-read live |
 | `moe-config` (ConfigMap) | the settings as env vars (+ `env`) |
-| NetworkPolicies | the router: only `networkPolicy.from`; Postgres: only the router and the indexer |
+| NetworkPolicies | the router: only `networkPolicy.from`; Postgres, the embedding server: only the router and the indexer |
 | Route / Ingress | off by default (`route.enabled`, `ingress.enabled`) |
 
 Probes: startup = `/health` (the port opens once the classifiers are loaded; up to
@@ -95,6 +99,31 @@ image (~1.3 GB), at the commits pinned in `src/shared/config.py` (`DOMAIN_REVISI
 version = a new pin and a new image. To try other weights without one: `classifiers.existingClaim`,
 a PVC holding `laya-domain-v4/` and `laya-complexity-v2/` (ReadWriteMany for several replicas),
 mounted at `/checkpoints`, where the router looks first.
+
+## The embedding server
+
+Memory needs embeddings: an OpenAI-compatible `POST {url}/embeddings` returning 1024 dimensions
+(bge-m3; the `chunks` column is that size). Either `memory.embedding.url` points at a server you
+already have, or the release runs its own:
+
+```yaml
+memory:
+  embedding:
+    server:
+      enabled: true          # leave memory.embedding.url empty: the router gets the release's URL
+```
+
+That is `moe-embeddings`: [Text Embeddings Inference](https://github.com/huggingface/text-embeddings-inference)
+serving `BAAI/bge-m3` on CPU, no GPU needed. Measured on 2 CPUs: ~3.4 GB RAM, a query (one per
+message) ~50 ms, a turn's chunks a few seconds (indexed in the background, after the answer).
+
+- The first start downloads the model from Hugging Face (~2.3 GB, so the pod needs access to
+  huggingface.co) into a PVC (`server.persistence`); later starts read it from there. Until it is
+  ready, conversations answer without retrieved memory and their turns are not indexed:
+  `python -m moe_router index --reindex` in a router pod afterwards.
+- `server.maxBatchTokens: 2048` keeps start-up memory low (the default 16384 needs >8 GB).
+- Off OpenShift: `server.podSecurityContext.runAsUser: 1001`. The image has no user of its own,
+  and `runAsNonRoot` refuses root.
 
 ## Upgrades
 

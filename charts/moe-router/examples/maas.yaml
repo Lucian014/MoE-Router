@@ -1,0 +1,37 @@
+# Models behind an OpenAI-compatible gateway (e.g. OpenShift AI Models-as-a-Service) with one key,
+# conversation memory with the release's own embedding server. Fill in the <...> values:
+#   oc create secret generic moe-router-env --from-literal=MODELS_API_KEY=<the gateway key>
+#   helm install moe charts/moe-router -f charts/moe-router/examples/maas.yaml
+
+image:
+  repository: ghcr.io/lucian014/moe-router
+  tag: "<image tag, e.g. sha-1234567>"
+
+registry:
+  defaults:
+    url: https://<gateway host>/v1
+    api_key_env: MODELS_API_KEY          # the key in the Secret below
+    timeout_seconds: 300                 # reasoning models can think for minutes
+  default_model: general
+  models:
+    - name: general
+      served_name: <model id at the gateway>
+      categories: [open-qa, brainstorming, creative-writing, text-rewrite, summarization, translation]
+    - name: coder
+      served_name: <model id at the gateway>
+      categories: [coding, math]
+
+secretEnv:
+  existingSecret: moe-router-env
+
+auth:
+  mode: keys                             # the router issues the keys: python -m moe_router keys create USER
+
+memory:
+  enabled: true
+  embedding:
+    server:
+      enabled: true                      # bge-m3 on CPU in <release>-embeddings
+
+networkPolicy:
+  enabled: false                         # a test install: reachable with port-forward / from other pods

@@ -1,0 +1,90 @@
+{{- if include "moe.embeddings.enabled" . }}
+{{- $srv := .Values.memory.embedding.server }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "moe.fullname" . }}-embeddings
+  labels:
+    {{- include "moe.labels" . | nindent 4 }}
+    app.kubernetes.io/component: embeddings
+spec:
+  replicas: 1
+  # the PVC is ReadWriteOnce: the old pod lets go of it before the new one starts
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "moe.selectorLabels" (dict "root" . "component" "embeddings") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "moe.labels" . | nindent 8 }}
+        app.kubernetes.io/component: embeddings
+    spec:
+      {{- include "moe.imagePullSecrets" . | nindent 6 }}
+      {{- with merge (deepCopy $srv.podSecurityContext) .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: embeddings
+          image: {{ $srv.image.repository }}:{{ $srv.image.tag }}
+          imagePullPolicy: {{ $srv.image.pullPolicy }}
+          args:
+            - --model-id={{ $srv.modelId }}
+            - --port=8080
+            - --max-batch-tokens={{ $srv.maxBatchTokens }}
+            - --max-client-batch-size=128     # the indexer sends all of a turn's chunks at once
+            - --auto-truncate
+          env:
+            - name: HUGGINGFACE_HUB_CACHE
+              value: /data
+            - name: RAYON_NUM_THREADS
+              value: {{ $srv.threads | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          # the first start downloads the model: up to 15 min
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            failureThreshold: 3
+          {{- with $srv.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          {{- if $srv.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "moe.fullname" . }}-embeddings
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with $srv.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $srv.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $srv.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
