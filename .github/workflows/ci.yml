@@ -127,6 +127,7 @@ jobs:
             "$base,auth.mode=keys,memory.indexer.separate=true,replicas=3,route.enabled=true,ingress.enabled=true,ingress.host=moe.example" \
             "$base,postgresql.enabled=false,postgresql.external.host=db,postgresql.auth.password=x,networkPolicy.enabled=false" \
             "$base,registry.default_model=coder" \
+            "$base,extraCA.configMap=ingress-ca,memory.indexer.separate=true,serviceAccount.create=false,serviceAccount.name=reader" \
             "-f charts/moe-router/ci/ci-values.yaml --set memory.embedding.url=,memory.embedding.server.enabled=true,memory.embedding.server.persistence.enabled=false" \
             "-f charts/moe-router/ci/ci-values.yaml --set memory.embedding.url=,memory.embedding.server.enabled=true,memory.embedding.server.podSecurityContext.runAsUser=1001" \
             "-f charts/moe-router/examples/maas.yaml" \

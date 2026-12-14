@@ -24,6 +24,20 @@ secretEnv:
 # Plain env vars for the router containers: any setting of src/moe_router/settings.py, src/shared/config.py.
 env: {}
 
+# The router's (and the indexer's) own ServiceAccount. Its token is mounted in the pods: grant it what the
+# models need (e.g. `view` in an OpenShift AI namespace) and set in the registry
+# api_key_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+serviceAccount:
+  create: true
+  name: ""                    # "" = <release>-router (create: false: an existing one, "" = default)
+
+# A CA added to the default ones for the router's HTTPS calls (models, embeddings), e.g. OpenShift's
+# ingress CA for model routes on https://*.apps.<cluster>: a ConfigMap in the release's namespace.
+# Read at start-up: after changing it, `oc rollout restart deploy/<release>-router`.
+extraCA:
+  configMap: ""
+  key: ca.crt
+
 # How the Bearer key on /v1 is checked:
 #   trusted  by a gateway in front; any key that arrives is accepted as its own user. Keep networkPolicy on.
 #   keys     by the router, which issues them (python -m moe_router keys create USER)

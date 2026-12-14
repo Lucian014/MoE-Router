@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 import httpx
 
 from shared.config import DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM
+from shared.tls import ssl_context
 
 
 def with_latest_tag(model_id: str) -> str:
@@ -34,7 +35,8 @@ class OpenAIEmbeddingClient(EmbeddingClient):
                  timeout: float = 60.0):
         self.url, self.model, self.dim = url.rstrip("/"), model, dim
         headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
-        self._client = httpx.AsyncClient(timeout=timeout, transport=transport, headers=headers)
+        self._client = httpx.AsyncClient(timeout=timeout, transport=transport, headers=headers,
+                                         verify=ssl_context())
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:

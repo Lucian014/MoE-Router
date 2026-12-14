@@ -261,3 +261,45 @@ def test_upstream_body_keeps_the_clients_limit():
     m = Model("m", "u", max_output_tokens=100)
     assert upstream_body({"model": "auto"}, "real", m) == {"model": "real", "max_tokens": 100}
     assert upstream_body({"max_completion_tokens": 7}, "real", m) == {"model": "real", "max_completion_tokens": 7}
+
+
+def test_headers_and_a_key_file_reach_the_server_for_chat_and_health(tmp_path):
+    token = tmp_path / "token"
+    token.write_text("sa-token")
+    model = Model("worker", "https://inference.example/ns/worker/v1", ("open-qa",), served_name="Worker",
+                  api_key_file=str(token), headers=(("x-gateway-model-name", "Worker"),))
+    seen = []
+
+    def handler(request: httpx.Request):
+        seen.append((request.url.path, request.headers.get("authorization"),
+                     request.headers.get("x-gateway-model-name")))
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "Worker"}]})
+        return httpx.Response(200, json={"choices": []})
+
+    from moe_router.registry import parse_registry
+    reg = parse_registry(f"""
+default_model: worker
+models:
+  - name: worker
+    url: {model.url}
+    served_name: Worker
+    api_key_file: {token}
+    headers: {{ x-gateway-model-name: Worker }}
+    categories: [open-qa]
+""")
+    assert reg.get("worker") == model
+
+    async def run():
+        ups = Upstreams(transport=httpx.MockTransport(handler))
+        monitor = HealthMonitor(transport=httpx.MockTransport(handler))
+        await ups.forward(model, "Worker", {"messages": []}, stream=False)
+        await monitor.check(reg)
+        await ups.close()
+        await monitor.close()
+        return monitor
+
+    monitor = asyncio.run(run())
+    assert seen == [("/ns/worker/v1/chat/completions", "Bearer sa-token", "Worker"),
+                    ("/ns/worker/v1/models", "Bearer sa-token", "Worker")]
+    assert monitor.statuses["worker"].up

@@ -72,6 +72,12 @@ class MemorySettings(_Settings):
     max_attempts: int = Field(3, ge=1, validation_alias="MEMORY_MAX_ATTEMPTS")
 
 
+class TLSSettings(_Settings):
+    # a CA added to the default ones for every outgoing HTTPS call (models, embeddings), e.g. OpenShift's
+    # ingress CA for https://*.apps.<cluster> routes; SSL_CERT_FILE would replace the defaults instead
+    extra_ca_file: str | None = Field(None, validation_alias="EXTRA_CA_FILE")
+
+
 class LifecycleSettings(_Settings):
     # the readinessProbe is `test -f <ready_file>`
     ready_file: str = Field("/tmp/ready", validation_alias="READY_FILE")
@@ -167,6 +173,11 @@ def get_checkpoint_settings() -> CheckpointSettings:
 @lru_cache
 def get_postgres_settings() -> PostgresSettings:
     return PostgresSettings()
+
+
+@lru_cache
+def get_tls_settings() -> TLSSettings:
+    return TLSSettings()
 
 
 @lru_cache

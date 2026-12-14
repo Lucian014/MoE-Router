@@ -24,6 +24,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      serviceAccountName: {{ include "moe.serviceAccountName" . }}
       {{- include "moe.imagePullSecrets" . | nindent 6 }}
       {{- with .Values.podSecurityContext }}
       securityContext:
@@ -96,6 +97,9 @@ spec:
               mountPath: /checkpoints
               readOnly: true
             {{- end }}
+            {{- if .Values.extraCA.configMap }}
+            {{- include "moe.extraCA.mount" . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: registry
           configMap:
@@ -105,6 +109,9 @@ spec:
           persistentVolumeClaim:
             claimName: {{ . }}
             readOnly: true
+        {{- end }}
+        {{- if .Values.extraCA.configMap }}
+        {{- include "moe.extraCA.volume" . | nindent 8 }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

@@ -168,7 +168,9 @@ model, `max_model_len` from vLLM as the context window).
   models whose server doesn't answer are skipped (`fallback:unavailable`)
 - the file is re-read every `MOE_ROUTER_RELOAD_SECONDS`; an invalid edit is logged, shown in
   `/ready` (`registry_error`) and the previous version kept. Invalid at start-up: the router doesn't start
-- API keys for the model servers: `api_key_env` names an env var (from a Secret), never the key itself
+- API keys for the model servers: `api_key_env` names an env var (from a Secret), never the key itself;
+  or `api_key_file`, a file re-read when it changes (a pod's ServiceAccount token). `headers`: extra
+  headers for the servers. A server with an internal CA: `EXTRA_CA_FILE` (added to the default CAs)
 
 Settings: `settings.py` (`MOE_ROUTER_*`); the classifiers, Postgres, the embedding model and the
 memory's knobs keep theirs (`shared/config.py`: `POSTGRES_*`, `EMBEDDING_*`, `RAG_*`, ...).

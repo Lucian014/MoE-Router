@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import httpx
 
 from moe_router.registry import Model
+from shared.tls import ssl_context
 
 # hop-by-hop or recomputed headers: not copied from the server's answer
 _DROP = {"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive", "server", "date"}
@@ -42,7 +43,7 @@ class Upstreams:
                  transport: httpx.AsyncBaseTransport | None = None):
         self.queue_timeout = queue_timeout
         self.connect_timeout = connect_timeout
-        self._client = httpx.AsyncClient(transport=transport, timeout=None,
+        self._client = httpx.AsyncClient(transport=transport, timeout=None, verify=ssl_context(),
                                          limits=httpx.Limits(max_connections=None, max_keepalive_connections=100))
         self._slots: dict[str, tuple[int, asyncio.Semaphore]] = {}
 
@@ -79,7 +80,7 @@ class Upstreams:
 
     async def _send(self, model: Model, served_name: str, body: dict, stream: bool,
                     sem: asyncio.Semaphore) -> Forwarded:
-        headers = {"content-type": "application/json"}
+        headers = {**dict(model.headers), "content-type": "application/json"}
         if key := model.api_key():
             headers["authorization"] = f"Bearer {key}"
         request = self._client.build_request(

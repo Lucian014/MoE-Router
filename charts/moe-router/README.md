@@ -63,6 +63,7 @@ that isn't in `models`, ...).
 | `moe-postgres` (StatefulSet) | Postgres 16 + pgvector, one pod, a PVC (`postgresql.enabled=false`: `postgresql.external`) |
 | `moe-indexer` (Deployment) | only with `memory.indexer.separate`: indexes the turns away from the router pods |
 | `moe-embeddings` (Deployment) | only with `memory.embedding.server.enabled`: bge-m3 on CPU, a PVC with the downloaded model |
+| `moe-router` (ServiceAccount) | the router's and the indexer's (`serviceAccount`): its token can authenticate them to the models |
 | `moe-registry` (ConfigMap) | `registry` from the values, mounted as a directory: re-read live |
 | `moe-config` (ConfigMap) | the settings as env vars (+ `env`) |
 | NetworkPolicies | the router: only `networkPolicy.from`; Postgres, the embedding server: only the router and the indexer |
@@ -80,6 +81,38 @@ file in the pods (within about a minute) and the router re-reads it; no restart.
 `oc edit configmap moe-registry` (the next `helm upgrade` puts the values back). An invalid
 catalog is refused by the router (logged, `/ready` shows `registry_error`) and the previous one
 kept. Check a catalog before: `python -m moe_router registry check registry.yaml --probe`.
+
+## Models on OpenShift AI in the same cluster
+
+Models deployed as LLMInferenceServices are reached on their route,
+`https://inference.apps.<cluster domain>/<namespace>/<model>/v1`, which wants a Kubernetes token
+allowed in the models' namespace and is signed by the cluster's ingress CA. The router's
+ServiceAccount token does it, mounted in the pods and renewed by Kubernetes; no Secret needed:
+
+```yaml
+registry:
+  defaults:
+    api_key_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  default_model: worker
+  models:
+    - name: worker
+      url: https://inference.apps.<cluster domain>/<namespace>/worker/v1
+      served_name: Worker                          # the model id there
+      headers: { x-gateway-model-name: Worker }    # llm-d's scheduler reads it before the body
+      categories: [open-qa, brainstorming, creative-writing, text-rewrite, summarization, translation]
+extraCA:
+  configMap: ingress-ca
+```
+
+```bash
+# the ingress CA, in the release's namespace (an admin, or whoever has it, e.g. a ConfigMap next to the models)
+oc create configmap ingress-ca --from-file=ca.crt=ingress-ca.crt
+# someone with rights in the models' namespace: let the router's ServiceAccount call them
+oc create rolebinding moe-router-view --clusterrole=view \
+  --serviceaccount=<release namespace>:<release>-router -n <models namespace>
+```
+
+Without the CA the health check reports a certificate error (`/ready`); without the RoleBinding, 403.
 
 ## Users (auth.mode)
 

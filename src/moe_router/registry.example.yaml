@@ -10,6 +10,8 @@
 defaults:
   url: http://localhost:11434/v1        # OpenAI-compatible base URL
   api_key_env: ""                       # env var with the servers' bearer token ("" = none)
+  # api_key_file: ...                   # or a file holding it, re-read when it changes (not both)
+  # headers: {}                         # extra headers sent to the servers; a model's add to these
   context_window: 4096                  # when neither the model nor its server gives it
   max_output_tokens: 1024               # max_tokens sent when the client sets no limit
   max_concurrency: 4                    # requests at once per model, per router replica
@@ -50,3 +52,13 @@ models:
 #    categories: [coding]
 #    tier: high
 #    # context_window: discovered from vLLM (max_model_len)
+
+# A model on OpenShift AI (LLMInferenceService) in the same cluster: the pod's own ServiceAccount token
+# (needs `view` in the models' namespace), the route's CA in EXTRA_CA_FILE:
+#
+#  - name: worker
+#    url: https://inference.apps.<cluster domain>/<namespace>/worker/v1
+#    served_name: Worker
+#    api_key_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+#    headers: { x-gateway-model-name: Worker }      # read by llm-d's scheduler before the body
+#    categories: [open-qa]
